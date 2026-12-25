@@ -166,44 +166,69 @@ jobs:
         env:
           PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
         run: |
-          /tmp/cloudflared tunnel --url "http://${WORKER_HOST}:${WORKER_PORT}" \
-            --no-autoupdate \
-            > /tmp/cloudflared.log 2>&1 &
-          echo $! > /tmp/cloudflared.pid
+          MAX_TUNNEL_ATTEMPTS=3
 
-          TUNNEL_URL="$(python - << 'EOF'
-          import sys
-          from pathlib import Path
-          from server.tunnel import wait_for_tunnel_url
+          stop_cloudflared() {
+            if [ -f /tmp/cloudflared.pid ]; then
+              pid="$(cat /tmp/cloudflared.pid 2>/dev/null || true)"
+              if [ -n "${pid}" ]; then
+                kill "${pid}" 2>/dev/null || true
+              fi
+              rm -f /tmp/cloudflared.pid
+            fi
+          }
 
-          url = wait_for_tunnel_url(Path("/tmp/cloudflared.log"), timeout_seconds=60)
-          if not url:
-              print("", end="")
-              sys.exit(1)
-          print(url, end="")
-          EOF
-          )"
+          TUNNEL_URL=""
+          for attempt in $(seq 1 "${MAX_TUNNEL_ATTEMPTS}"); do
+            echo "Starting Cloudflare Quick Tunnel (attempt ${attempt}/${MAX_TUNNEL_ATTEMPTS})..."
+            stop_cloudflared
+            : > /tmp/cloudflared.log
+
+            /tmp/cloudflared tunnel --url "http://${WORKER_HOST}:${WORKER_PORT}" \
+              --no-autoupdate \
+              > /tmp/cloudflared.log 2>&1 &
+            echo $! > /tmp/cloudflared.pid
+
+            if ! TUNNEL_URL="$(python -m server.tunnel wait-url \
+              --log /tmp/cloudflared.log \
+              --timeout 90 \
+              --interval 1 \
+              --pid-file /tmp/cloudflared.pid)"; then
+              TUNNEL_URL=""
+              tail -n 20 /tmp/cloudflared.log | python -c 'import sys; from server.tunnel import redact_secrets; print(redact_secrets(sys.stdin.read()), end="")' >&2 || true
+              echo "WARNING: Tunnel attempt ${attempt} did not produce a public URL." >&2
+              if [ "${attempt}" -lt "${MAX_TUNNEL_ATTEMPTS}" ]; then
+                sleep 5
+              fi
+              continue
+            fi
+
+            echo "Candidate tunnel URL: ${TUNNEL_URL}"
+            if python -m server.tunnel wait-health \
+              --url "${TUNNEL_URL}" \
+              --timeout 150 \
+              --interval 3 \
+              --request-timeout 10 \
+              --pid-file /tmp/cloudflared.pid; then
+              echo "Public health check succeeded for ${MODEL_KEY} (${WORKER_ID})."
+              break
+            fi
+
+            echo "WARNING: Tunnel attempt ${attempt} did not pass the public health check." >&2
+            TUNNEL_URL=""
+            if [ "${attempt}" -lt "${MAX_TUNNEL_ATTEMPTS}" ]; then
+              echo "Retrying with a fresh Cloudflare Quick Tunnel..."
+              sleep 5
+            fi
+          done
 
           if [ -z "${TUNNEL_URL}" ]; then
-            echo "Failed to discover Cloudflare Quick Tunnel URL."
+            echo "ERROR: Public tunnel health check did not pass after ${MAX_TUNNEL_ATTEMPTS} attempts." >&2
+            stop_cloudflared
             exit 1
           fi
 
           echo "TUNNEL_URL=${TUNNEL_URL}" >> "${GITHUB_ENV}"
-
-          TUNNEL_OK=0
-          for i in $(seq 1 20); do
-            if curl -sf "${TUNNEL_URL}/health" | python -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="ok" and d.get("ollama",{}).get("model_loaded") else 1)' 2>/dev/null; then
-              echo "Public health check succeeded for ${MODEL_KEY} (${WORKER_ID})."
-              TUNNEL_OK=1
-              break
-            fi
-            sleep 2
-          done
-          if [ "${TUNNEL_OK}" -ne 1 ]; then
-            echo "ERROR: Public tunnel health check did not pass."
-            exit 1
-          fi
 
           if [ -z "${PAT_TOKEN}" ]; then
             echo "ERROR: PAT_TOKEN secret is required to update the 'models list' release."

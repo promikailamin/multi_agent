@@ -51,6 +51,8 @@ openssl rand -hex 32 | gh secret set WORKER_TOKEN --repo promikailamin/multi_age
 
 Trigger `.github/workflows/models.yml` via **Actions → Distributed Model Workers → Run workflow** with your desired `worker_minutes` (up to `350`). The matrix starts six CPU-only runners, installs Ollama, pulls the configured Q4_K_M Qwen2.5-Coder model on each runner, and registers each ready worker tunnel as `model_1`..`model_6` in the `models list` GitHub Release. The release is reset to `{}` automatically by the cleanup job.
 
+Each worker monitors its `cloudflared` process while waiting for a Quick Tunnel URL, retries public `/health` checks until the worker and model are ready, and starts up to three fresh tunnels if a tunnel fails. The worker URL is registered only after the public health check succeeds.
+
 ### 4. Configure the client CLI
 
 Auto-discover the six worker URLs from the `models list` release:
