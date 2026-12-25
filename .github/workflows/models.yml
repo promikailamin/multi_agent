@@ -131,16 +131,8 @@ jobs:
           chmod +x /tmp/cloudflared
           /tmp/cloudflared --version
 
-      - name: Validate WORKER_TOKEN and start worker API
-        env:
-          WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+      - name: Start worker API
         run: |
-          if [ -z "${WORKER_TOKEN}" ]; then
-            echo "ERROR: WORKER_TOKEN secret is required so the client CLI can authenticate."
-            exit 1
-          fi
-          echo "::add-mask::${WORKER_TOKEN}"
-
           python -m uvicorn server.worker_api:app \
             --host "${WORKER_HOST}" \
             --port "${WORKER_PORT}" \

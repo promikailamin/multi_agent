@@ -9,11 +9,10 @@ import uuid
 from collections import OrderedDict
 from typing import Any, Dict
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
-from server.auth import verify_bearer_token
 from server.ollama_client import OllamaClient, OllamaError
 from server.schemas import (
     CancelRequest,
@@ -158,7 +157,7 @@ async def health():
 
 
 @app.get("/v1/worker", response_model=WorkerMetadata)
-async def worker_info(_token: str = Depends(verify_bearer_token)) -> WorkerMetadata:
+async def worker_info() -> WorkerMetadata:
     ollama_status = await _ollama.health()
     ready = bool(ollama_status.get("reachable") and ollama_status.get("model_loaded"))
     return WorkerMetadata(
@@ -174,7 +173,6 @@ async def worker_info(_token: str = Depends(verify_bearer_token)) -> WorkerMetad
 @app.post("/v1/validate", response_model=ValidateResponse)
 async def validate_response(
     body: ValidateRequest,
-    _token: str = Depends(verify_bearer_token),
 ) -> ValidateResponse:
     try:
         normalized = WorkerResponse.model_validate(body.payload)
@@ -187,7 +185,6 @@ async def validate_response(
 @app.post("/v1/cancel", response_model=CancelResponse)
 async def cancel_request(
     body: CancelRequest,
-    _token: str = Depends(verify_bearer_token),
 ) -> CancelResponse:
     _mark_cancelled(body.request_id)
     return CancelResponse(
@@ -306,7 +303,6 @@ async def _run_chat_job(job_id: str, req: ChatRequest) -> None:
 @app.post("/v1/jobs", response_model=ChatJobStatus, status_code=status.HTTP_202_ACCEPTED)
 async def create_chat_job(
     req: ChatRequest,
-    _token: str = Depends(verify_bearer_token),
 ) -> ChatJobStatus:
     """Queue an inference request so Cloudflare never waits on a multi-minute CPU generation."""
     job_id = f"job-{uuid.uuid4().hex[:12]}"
@@ -327,7 +323,6 @@ async def create_chat_job(
 @app.get("/v1/jobs/{job_id}", response_model=ChatJobStatus)
 async def get_chat_job(
     job_id: str,
-    _token: str = Depends(verify_bearer_token),
 ) -> ChatJobStatus:
     job = _jobs.get(job_id)
     if job is None:
@@ -341,7 +336,6 @@ async def get_chat_job(
 @app.post("/v1/chat", response_model=WorkerResponse)
 async def chat(
     req: ChatRequest,
-    _token: str = Depends(verify_bearer_token),
 ) -> WorkerResponse:
     try:
         return await _perform_chat(req)

@@ -14,20 +14,13 @@ from client.schemas import WorkerHealth, WorkerResponse
 
 
 class WorkerClientError(RuntimeError):
-    """Raised on worker transport, authentication, or schema failures."""
+    """Raised on worker transport or schema failures."""
 
 
 class WorkerClient:
     def __init__(self, timeout_seconds: float = 900.0, poll_interval_seconds: float = 2.0) -> None:
         self.timeout_seconds = timeout_seconds
         self.poll_interval_seconds = poll_interval_seconds
-
-    @staticmethod
-    def _check_auth(resp: httpx.Response, worker_id: str) -> None:
-        if resp.status_code in {401, 403}:
-            raise WorkerClientError(
-                f"Authentication failed for worker '{worker_id}' (HTTP {resp.status_code})."
-            )
 
     @staticmethod
     def _validate_worker_response(
@@ -151,10 +144,6 @@ class WorkerClient:
     ) -> WorkerResponse:
         if not endpoint.url:
             raise WorkerClientError(f"Worker '{endpoint.worker_id}' has no configured URL.")
-        if not endpoint.token:
-            raise WorkerClientError(
-                f"Worker '{endpoint.worker_id}' has no bearer token configured in environment."
-            )
 
         request_id = f"req-{uuid.uuid4().hex[:12]}"
         payload = {
@@ -172,11 +161,7 @@ class WorkerClient:
             },
             "response_format": "json",
         }
-        auth_headers = {"Authorization": f"Bearer {endpoint.token}"}
-        post_headers = {
-            "Authorization": f"Bearer {endpoint.token}",
-            "Content-Type": "application/json",
-        }
+        post_headers = {"Content-Type": "application/json"}
         raw: Any = None
 
         try:
@@ -191,11 +176,9 @@ class WorkerClient:
                     legacy = client.post(
                         f"{endpoint.url}/v1/chat", json=payload, headers=post_headers
                     )
-                    self._check_auth(legacy, endpoint.worker_id)
                     legacy.raise_for_status()
                     raw = legacy.json()
                 else:
-                    self._check_auth(submit, endpoint.worker_id)
                     submit.raise_for_status()
                     submission = submit.json()
                     if not isinstance(submission, dict) or not isinstance(
@@ -208,10 +191,7 @@ class WorkerClient:
                     deadline = time.monotonic() + self.timeout_seconds
 
                     while True:
-                        poll = client.get(
-                            f"{endpoint.url}/v1/jobs/{job_id}", headers=auth_headers
-                        )
-                        self._check_auth(poll, endpoint.worker_id)
+                        poll = client.get(f"{endpoint.url}/v1/jobs/{job_id}")
                         poll.raise_for_status()
                         state = poll.json()
                         if not isinstance(state, dict):

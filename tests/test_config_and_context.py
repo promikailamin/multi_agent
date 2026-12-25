@@ -26,11 +26,12 @@ class TestConfigLoading(unittest.TestCase):
                 "\n".join(
                     [
                         "# comment",
-                        "ARCHITECT_URL=https://architect.trycloudflare.com/",
-                        'DEVELOPER_TOKEN="dev secret"',
-                        "export REVIEWER_TOKEN='review secret' # trailing comment",
-                        "TESTER_TOKEN=test-secret # inline comment",
-                        "WORKER_TOKEN=from-dotenv",
+                        "ARCHITECT_URL=https://from-dotenv.trycloudflare.com/",
+                        'DEVELOPER_URL="https://developer.trycloudflare.com/"',
+                        "export REVIEWER_URL='https://reviewer.trycloudflare.com/' # trailing comment",
+                        "TESTER_URL=https://tester.trycloudflare.com/ # inline comment",
+                        "WORKER_URL=https://worker.trycloudflare.com/",
+                        "DEBUGGER_URL=https://debugger.trycloudflare.com/",
                         "IGNORED_LINE_WITHOUT_EQUALS",
                         "BAD-KEY=ignored",
                     ]
@@ -38,30 +39,27 @@ class TestConfigLoading(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            env = {"WORKER_TOKEN": "from-process"}
+            env = {"ARCHITECT_URL": "https://from-process.trycloudflare.com"}
             with patch.dict(os.environ, env, clear=True):
                 cfg = load_config(config_path=root / "missing.yml", project_root=root)
 
-                self.assertEqual(cfg.workers["architect"].url, "https://architect.trycloudflare.com")
-                self.assertEqual(cfg.workers["developer"].token, "dev secret")
-                self.assertEqual(cfg.workers["reviewer"].token, "review secret")
-                self.assertEqual(cfg.workers["tester"].token, "test-secret")
-                self.assertEqual(cfg.workers["worker"].token, "from-process")
-                self.assertIsNone(cfg.workers["debugger"].token)
+                self.assertEqual(cfg.workers["architect"].url, "https://from-process.trycloudflare.com")
+                self.assertEqual(cfg.workers["developer"].url, "https://developer.trycloudflare.com")
+                self.assertEqual(cfg.workers["reviewer"].url, "https://reviewer.trycloudflare.com")
+                self.assertEqual(cfg.workers["tester"].url, "https://tester.trycloudflare.com")
+                self.assertEqual(cfg.workers["worker"].url, "https://worker.trycloudflare.com")
+                self.assertEqual(cfg.workers["debugger"].url, "https://debugger.trycloudflare.com")
 
-    def test_env_url_expansion_and_shared_token_fallback(self) -> None:
+    def test_env_url_expansion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = {
                 "ARCHITECT_URL": "https://${TUNNEL_HOST}/",
                 "TUNNEL_HOST": "tunnel.example.test",
-                "AGENT_SHARED_TOKEN": "shared-token",
             }
             with patch.dict(os.environ, env, clear=True):
                 cfg = load_config(config_path=root / "missing.yml", project_root=root)
                 self.assertEqual(cfg.workers["architect"].url, "https://tunnel.example.test")
-                self.assertEqual(cfg.workers["developer"].token, "shared-token")
-                self.assertEqual(cfg.workers["tester"].token, "shared-token")
 
     def test_unresolved_url_placeholder_is_cleared(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

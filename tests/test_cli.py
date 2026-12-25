@@ -320,14 +320,13 @@ class TestCLIConfig(unittest.TestCase):
     def setUp(self) -> None:
         self.runner = CliRunner()
 
-    def test_config_show_redacts_token_presence(self) -> None:
+    def test_config_show_prints_urls_and_models(self) -> None:
         cfg = AgentConfig(
             workers={
                 "architect": WorkerEndpointConfig(
                     worker_id="architect",
                     url="https://arch.test",
                     model="qwen2.5-coder:7b-instruct-q4_K_M",
-                    token="super-secret-token",
                 ),
                 "developer": WorkerEndpointConfig(
                     worker_id="developer", url="", model="qwen2.5-coder:7b-instruct-q4_K_M"
@@ -339,9 +338,9 @@ class TestCLIConfig(unittest.TestCase):
         ), patch("client.cli.DEFAULT_CONFIG_PATH", Path(tmp) / "config.yml"):
             result = self.runner.invoke(main, ["config", "show"])
         self.assertEqual(result.exit_code, 0, result.output)
-        self.assertIn("token=set", result.output)
-        self.assertIn("token=missing", result.output)
-        self.assertNotIn("super-secret-token", result.output)
+        self.assertIn("url=https://arch.test", result.output)
+        self.assertIn("url=(unset)", result.output)
+        self.assertNotIn("token=", result.output)
 
     def test_config_set_reports_success_and_validation_error(self) -> None:
         with patch("client.cli.save_config_value", return_value=Path("/tmp/config.yml")) as save:

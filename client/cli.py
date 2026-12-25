@@ -278,22 +278,21 @@ def config() -> None:
 
 @config.command("show")
 def config_show() -> None:
-    """Display active non-secret configuration (tokens are never printed)."""
+    """Display active client configuration."""
     cfg = load_config()
     click.echo(f"Config path: {DEFAULT_CONFIG_PATH}")
     click.echo(f"Project root: {cfg.project_root}")
     click.echo(f"Max parallel tasks: {cfg.max_parallel_tasks}")
     click.echo(f"Apply mode: {cfg.apply_mode}")
     for wid, wcfg in cfg.workers.items():
-        token_state = "set" if wcfg.token else "missing"
-        click.echo(f"  {wid:10s}: url={wcfg.url or '(unset)'} model={wcfg.model} token={token_state}")
+        click.echo(f"  {wid:10s}: url={wcfg.url or '(unset)'} model={wcfg.model}")
 
 
 @config.command("set")
 @click.argument("key")
 @click.argument("value")
 def config_set(key: str, value: str) -> None:
-    """Save a non-secret configuration key (e.g. architect_url https://...)."""
+    """Save a configuration key (e.g. architect_url https://...)."""
     try:
         path = save_config_value(key, value)
     except ValueError as exc:

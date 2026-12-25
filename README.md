@@ -35,16 +35,14 @@ python -m pip install -e ".[server,dev]"
 
 ### 2. Configure GitHub repository secrets
 
-Set these secrets under **Settings → Secrets and variables → Actions**:
+Set this secret under **Settings → Secrets and variables → Actions**:
 
 - `PAT_TOKEN` — GitHub token used by `models.yml` to create, update, and reset the `models list` release and to register worker URLs.
-- `WORKER_TOKEN` — shared random bearer token used by the worker API. The local client must use the same value (as `AGENT_SHARED_TOKEN` or per-role tokens).
 
 With the GitHub CLI:
 
 ```bash
 gh secret set PAT_TOKEN --repo promikailamin/multi_agent
-openssl rand -hex 32 | gh secret set WORKER_TOKEN --repo promikailamin/multi_agent
 ```
 
 ### 3. Start the worker pool (GitHub Actions)
@@ -63,13 +61,9 @@ Auto-discover the six worker URLs from the `models list` release:
 agent discover --repo promikailamin/multi_agent --wait --save
 ```
 
-Then provide the shared token (or six role-specific tokens) via environment variables or a project-local `.env` file (loaded automatically without overriding existing environment variables):
-
-```bash
-export AGENT_SHARED_TOKEN="<same value as WORKER_TOKEN>"
-# Or set ARCHITECT_TOKEN, DEVELOPER_TOKEN, DEBUGGER_TOKEN, WORKER_TOKEN,
-# REVIEWER_TOKEN, and TESTER_TOKEN individually.
-```
+Worker endpoints are unauthenticated: no token or secret is required by the
+client. URLs can also be kept in a project-local `.env` file (loaded automatically
+without overriding existing environment variables).
 
 If writing URLs manually instead:
 
@@ -116,15 +110,15 @@ Staged deletion requires explicit approval unless `require_approval_for_delete` 
 - `agent rollback` — Revert the last applied changeset and restore its staged files to pending.
 - `agent logs` — List recent session audit logs.
 - `agent discover` — Auto-discover worker URLs from the `models list` release (optional `--wait`, `--save`).
-- `agent config show|set` — Show or update non-secret configuration (`~/.config/distributed-agent/config.yml`).
+- `agent config show|set` — Show or update configuration (`~/.config/distributed-agent/config.yml`).
 
 ## Security Notes
 
 - Ollama binds to loopback (`127.0.0.1:11434`) only — never expose it directly.
-- Every worker API request requires `Authorization: Bearer <token>` and validates worker/task identity.
+- Worker API endpoints are public through the temporary Cloudflare Quick Tunnel and require no bearer token.
 - Workers never modify your project directly; all file writes and patches are validated locally against path traversal, symlink escapes, protected paths, and task file ownership/forbidden-file policies.
 - Shell commands execute without confirmation prompts or allowlist restrictions by default (`require_approval_for_shell: false`, `enforce_allowlist: false` in `config/safety.yml`). You can enable either setting at any time.
-- Secrets are never written by `agent config set`; audit logs redact tokens and secret-like values.
+- Audit logs redact secret-like values; `agent config set` refuses secret-looking keys.
 
 ## Testing and CI
 

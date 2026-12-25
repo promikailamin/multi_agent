@@ -27,12 +27,11 @@ def mock_httpx_client(handler):
         yield
 
 
-def _endpoint(worker_id: str = "architect", token: str | None = "secret-token") -> WorkerEndpointConfig:
+def _endpoint(worker_id: str = "architect") -> WorkerEndpointConfig:
     return WorkerEndpointConfig(
         worker_id=worker_id,
         url="https://worker.example.test",
         model="qwen2.5-coder:7b",
-        token=token,
     )
 
 
@@ -251,7 +250,7 @@ class TestWorkerClientChat(unittest.TestCase):
 
         self.assertEqual(state["urls"][0], "POST https://worker.example.test/v1/jobs")
         self.assertEqual(state["urls"][1], "GET https://worker.example.test/v1/jobs/job-1")
-        self.assertEqual(state["auth"], "Bearer secret-token")
+        self.assertIsNone(state["auth"])
         self.assertEqual(state["payload"]["role"], "architect")
         self.assertEqual(state["payload"]["task"]["description"], "do work")
         self.assertEqual(state["payload"]["task"]["owned_files"], ["app.py"])
@@ -262,19 +261,15 @@ class TestWorkerClientChat(unittest.TestCase):
         self.assertEqual(result.summary, "implemented")
         self.assertEqual(result.task_id, "task-001")
 
-    def test_missing_url_and_token_raise_before_network(self) -> None:
+    def test_missing_url_raises_before_network(self) -> None:
         with self.assertRaisesRegex(WorkerClientError, "no configured URL"):
-            self._send(WorkerEndpointConfig(worker_id="architect", url="", model="m", token="t"))
-        with self.assertRaisesRegex(WorkerClientError, "no bearer token"):
-            self._send(_endpoint(token=None))
-        with self.assertRaisesRegex(WorkerClientError, "no bearer token"):
-            self._send(_endpoint(token=""))
+            self._send(WorkerEndpointConfig(worker_id="architect", url="", model="m"))
 
-    def test_authentication_failure_is_explicit(self) -> None:
+    def test_http_auth_status_is_reported_as_http_error(self) -> None:
         for code in (401, 403):
             with self.subTest(code=code), mock_httpx_client(
-                lambda request, c=code: httpx.Response(c, json={"detail": "bad token"})
-            ), self.assertRaisesRegex(WorkerClientError, "Authentication failed"):
+                lambda request, c=code: httpx.Response(c, json={"detail": "rejected"})
+            ), self.assertRaisesRegex(WorkerClientError, f"HTTP {code}"):
                 self._send()
 
     def test_http_errors_include_status_and_body_snippet(self) -> None:

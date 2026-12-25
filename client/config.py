@@ -1,4 +1,4 @@
-"""Client configuration loader for non-secret settings and env-backed tokens."""
+"""Client configuration loader for non-secret settings and env-backed URLs."""
 
 from __future__ import annotations
 
@@ -14,12 +14,12 @@ DEFAULT_CONFIG_PATH = Path.home() / ".config" / "distributed-agent" / "config.ym
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 DEFAULT_WORKERS: Dict[str, Dict[str, str]] = {
-    "architect": {"url_env": "ARCHITECT_URL", "token_env": "ARCHITECT_TOKEN", "model": "qwen2.5-coder:7b-instruct-q4_K_M"},
-    "developer": {"url_env": "DEVELOPER_URL", "token_env": "DEVELOPER_TOKEN", "model": "qwen2.5-coder:7b-instruct-q4_K_M"},
-    "debugger": {"url_env": "DEBUGGER_URL", "token_env": "DEBUGGER_TOKEN", "model": "qwen2.5-coder:3b-instruct-q4_K_M"},
-    "worker": {"url_env": "WORKER_URL", "token_env": "WORKER_TOKEN", "model": "qwen2.5-coder:3b-instruct-q4_K_M"},
-    "reviewer": {"url_env": "REVIEWER_URL", "token_env": "REVIEWER_TOKEN", "model": "qwen2.5-coder:3b-instruct-q4_K_M"},
-    "tester": {"url_env": "TESTER_URL", "token_env": "TESTER_TOKEN", "model": "qwen2.5-coder:3b-instruct-q4_K_M"},
+    "architect": {"url_env": "ARCHITECT_URL", "model": "qwen2.5-coder:7b-instruct-q4_K_M"},
+    "developer": {"url_env": "DEVELOPER_URL", "model": "qwen2.5-coder:7b-instruct-q4_K_M"},
+    "debugger": {"url_env": "DEBUGGER_URL", "model": "qwen2.5-coder:3b-instruct-q4_K_M"},
+    "worker": {"url_env": "WORKER_URL", "model": "qwen2.5-coder:3b-instruct-q4_K_M"},
+    "reviewer": {"url_env": "REVIEWER_URL", "model": "qwen2.5-coder:3b-instruct-q4_K_M"},
+    "tester": {"url_env": "TESTER_URL", "model": "qwen2.5-coder:3b-instruct-q4_K_M"},
 }
 
 _FORBIDDEN_CONFIG_KEY_PARTS = ("token", "secret", "password", "api_key", "apikey", "auth", "bearer")
@@ -46,7 +46,6 @@ class WorkerEndpointConfig:
     worker_id: str
     url: str
     model: str
-    token: Optional[str] = None
 
 
 @dataclass
@@ -157,7 +156,6 @@ def load_config(
     # A project-local .env is loaded after the project root is known. Existing
     # process environment variables always take precedence over .env values.
     _load_dotenv_file(resolved_root / ".env")
-    shared_token = os.environ.get("AGENT_SHARED_TOKEN", "").strip() or None
 
     workers: Dict[str, WorkerEndpointConfig] = {}
     for wid, defaults in DEFAULT_WORKERS.items():
@@ -167,12 +165,10 @@ def load_config(
         if url.startswith("${") and url.endswith("}"):
             url = ""
         model = str(uw.get("model") or defaults["model"])
-        token = os.environ.get(defaults["token_env"], "").strip() or shared_token
         workers[wid] = WorkerEndpointConfig(
             worker_id=wid,
             url=url.rstrip("/"),
             model=model,
-            token=token,
         )
 
     return AgentConfig(

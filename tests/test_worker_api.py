@@ -1,9 +1,8 @@
-"""Tests for the authenticated FastAPI worker service."""
+"""Tests for the unauthenticated FastAPI worker service."""
 
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -49,14 +48,9 @@ def _health(status="ok", model="qwen2.5-coder:7b", model_loaded=True):
 
 
 class WorkerAPITestCase(unittest.TestCase):
-    token = "test-worker-token"
-
     def setUp(self) -> None:
-        self._env = patch.dict(os.environ, {"WORKER_TOKEN": self.token})
-        self._env.start()
         self._client_ctx = TestClient(worker_api.app)
         self.client = self._client_ctx.__enter__()
-        self.auth = {"Authorization": f"Bearer {self.token}"}
         worker_api._cancelled_requests.clear()
         worker_api._jobs.clear()
 
@@ -64,19 +58,14 @@ class WorkerAPITestCase(unittest.TestCase):
         self._client_ctx.__exit__(None, None, None)
         worker_api._cancelled_requests.clear()
         worker_api._jobs.clear()
-        self._env.stop()
 
 
-class TestWorkerAuthAndMetadata(WorkerAPITestCase):
-    def test_worker_metadata_requires_auth_token(self) -> None:
-        resp = self.client.get("/v1/worker")
-        self.assertEqual(resp.status_code, 401)
-        resp = self.client.get("/v1/worker", headers={"Authorization": "Bearer wrong"})
-        self.assertEqual(resp.status_code, 401)
+class TestWorkerMetadata(WorkerAPITestCase):
+    def test_worker_metadata_is_public_without_auth(self) -> None:
         with patch.object(worker_api._ollama, "health", new=AsyncMock(return_value={
             "reachable": True, "model_loaded": True, "available_models": [worker_api.OLLAMA_MODEL]
         })):
-            resp = self.client.get("/v1/worker", headers=self.auth)
+            resp = self.client.get("/v1/worker")
         self.assertEqual(resp.status_code, 200)
         data = resp.json()
         self.assertEqual(data["worker_id"], worker_api.WORKER_ID)
@@ -84,14 +73,12 @@ class TestWorkerAuthAndMetadata(WorkerAPITestCase):
         self.assertEqual(data["status"], "ready")
         self.assertEqual(data["max_concurrency"], worker_api.MAX_CONCURRENCY)
 
-    def test_missing_server_token_returns_503(self) -> None:
-        with patch("server.auth.get_expected_token", return_value=None):
-            resp = self.client.get("/v1/worker", headers=self.auth)
-        self.assertEqual(resp.status_code, 503)
-
-    def test_malformed_authorization_header_is_rejected(self) -> None:
-        resp = self.client.get("/v1/worker", headers={"Authorization": "Basic abc"})
-        self.assertEqual(resp.status_code, 401)
+    def test_authorization_header_is_ignored(self) -> None:
+        with patch.object(worker_api._ollama, "health", new=AsyncMock(return_value={
+            "reachable": True, "model_loaded": True, "available_models": [worker_api.OLLAMA_MODEL]
+        })):
+            resp = self.client.get("/v1/worker", headers={"Authorization": "Basic abc"})
+        self.assertEqual(resp.status_code, 200)
 
     def test_health_ready_and_degraded(self) -> None:
         with patch.object(worker_api._ollama, "health", new=AsyncMock(return_value={
@@ -118,7 +105,7 @@ class TestWorkerAuthAndMetadata(WorkerAPITestCase):
             "summary": "done",
             "files_to_edit": [{"path": "a.py", "content": "x=2\n"}],
         }
-        resp = self.client.post("/v1/validate", json={"payload": payload}, headers=self.auth)
+        resp = self.client.post("/v1/validate", json={"payload": payload})
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertTrue(body["valid"])
@@ -127,7 +114,7 @@ class TestWorkerAuthAndMetadata(WorkerAPITestCase):
 
     def test_validate_endpoint_reports_schema_errors(self) -> None:
         resp = self.client.post(
-            "/v1/validate", json={"payload": {"status": "not-a-valid-status"}}, headers=self.auth
+            "/v1/validate", json={"payload": {"status": "not-a-valid-status"}}
         )
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
@@ -135,9 +122,10 @@ class TestWorkerAuthAndMetadata(WorkerAPITestCase):
         self.assertGreaterEqual(len(body["errors"]), 2)
         self.assertIsNone(body["normalized"])
 
-    def test_validate_endpoint_requires_auth(self) -> None:
+    def test_validate_endpoint_is_public_without_auth(self) -> None:
         resp = self.client.post("/v1/validate", json={"payload": {}})
-        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()["valid"])
 
 
 class TestWorkerChatAndCancel(WorkerAPITestCase):
@@ -147,13 +135,13 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
         self.assertFalse(worker_api._consume_cancelled("req-abc"))
 
     def test_cancelled_request_is_rejected_without_calling_ollama(self) -> None:
-        resp = self.client.post("/v1/cancel", json={"request_id": "req-cancel"}, headers=self.auth)
+        resp = self.client.post("/v1/cancel", json={"request_id": "req-cancel"})
         self.assertEqual(resp.status_code, 200)
         self.assertTrue(resp.json()["cancelled"])
 
         chat_mock = AsyncMock(return_value='{"summary": "should not run"}')
         with patch.object(worker_api._ollama, "chat", new=chat_mock):
-            resp = self.client.post("/v1/chat", json=_chat_body(request_id="req-cancel"), headers=self.auth)
+            resp = self.client.post("/v1/chat", json=_chat_body(request_id="req-cancel"))
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.json()["status"], "rejected")
         self.assertIn("cancelled", resp.json()["summary"])
@@ -162,8 +150,8 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
     def test_chat_rejects_second_use_only_until_consumed_then_allows_retry(self) -> None:
         worker_api._mark_cancelled("req-retry")
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value='{"summary": "ok"}')):
-            first = self.client.post("/v1/chat", json=_chat_body(request_id="req-retry"), headers=self.auth)
-            second = self.client.post("/v1/chat", json=_chat_body(request_id="req-retry"), headers=self.auth)
+            first = self.client.post("/v1/chat", json=_chat_body(request_id="req-retry"))
+            second = self.client.post("/v1/chat", json=_chat_body(request_id="req-retry"))
         self.assertEqual(first.json()["status"], "rejected")
         self.assertEqual(second.json()["status"], "completed")
 
@@ -188,7 +176,7 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
             return model_output
 
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(side_effect=fake_chat)):
-            resp = self.client.post("/v1/chat", json=_chat_body(max_tokens=512), headers=self.auth)
+            resp = self.client.post("/v1/chat", json=_chat_body(max_tokens=512))
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertEqual(body["request_id"], "req-123")
@@ -206,13 +194,13 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
     def test_json_inside_surrounding_text_is_extracted(self) -> None:
         raw = 'Sure, here is the JSON: {"status": "completed", "summary": "ok"} trailing }'
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value=raw)):
-            resp = self.client.post("/v1/chat", json=_chat_body(), headers=self.auth)
+            resp = self.client.post("/v1/chat", json=_chat_body())
         self.assertEqual(resp.json()["status"], "completed")
         self.assertEqual(resp.json()["summary"], "ok")
 
     def test_invalid_json_output_returns_needs_revision(self) -> None:
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value="not json at all")):
-            resp = self.client.post("/v1/chat", json=_chat_body(), headers=self.auth)
+            resp = self.client.post("/v1/chat", json=_chat_body())
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         self.assertEqual(body["status"], "needs_revision")
@@ -223,7 +211,7 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
     def test_json_with_invalid_schema_returns_needs_revision(self) -> None:
         raw = '{"status": "impossible-value", "summary": "bad"}'
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value=raw)):
-            resp = self.client.post("/v1/chat", json=_chat_body(), headers=self.auth)
+            resp = self.client.post("/v1/chat", json=_chat_body())
         body = resp.json()
         self.assertEqual(body["status"], "needs_revision")
         self.assertIn("invalid structured JSON", body["summary"])
@@ -238,7 +226,7 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
 
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(side_effect=fake_chat)):
             resp = self.client.post(
-                "/v1/chat", json=_chat_body(response_format="text"), headers=self.auth
+                "/v1/chat", json=_chat_body(response_format="text")
             )
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
@@ -249,14 +237,15 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
 
     def test_ollama_errors_return_502(self) -> None:
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(side_effect=OllamaError("model crash"))):
-            resp = self.client.post("/v1/chat", json=_chat_body(), headers=self.auth)
+            resp = self.client.post("/v1/chat", json=_chat_body())
         self.assertEqual(resp.status_code, 502)
         self.assertIn("model crash", resp.json()["detail"])
 
-    def test_chat_requires_auth_and_valid_request_schema(self) -> None:
-        resp = self.client.post("/v1/chat", json=_chat_body())
-        self.assertEqual(resp.status_code, 401)
-        resp = self.client.post("/v1/chat", json={"request_id": "x"}, headers=self.auth)
+    def test_chat_is_public_and_validates_request_schema(self) -> None:
+        with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value='{"summary": "ok"}')):
+            resp = self.client.post("/v1/chat", json=_chat_body())
+        self.assertEqual(resp.status_code, 200)
+        resp = self.client.post("/v1/chat", json={"request_id": "x"})
         self.assertEqual(resp.status_code, 422)
 
     def test_cancelled_requests_registry_is_bounded(self) -> None:
@@ -279,7 +268,7 @@ class TestWorkerJobs(WorkerAPITestCase):
         deadline = time.monotonic() + 3.0
         last: dict = {}
         while time.monotonic() < deadline:
-            resp = self.client.get(f"/v1/jobs/{job_id}", headers=self.auth)
+            resp = self.client.get(f"/v1/jobs/{job_id}")
             self.assertEqual(resp.status_code, 200, resp.text)
             last = resp.json()
             if last["status"] in {"completed", "failed", "cancelled"}:
@@ -307,7 +296,7 @@ class TestWorkerJobs(WorkerAPITestCase):
 
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(side_effect=fake_chat)):
             resp = self.client.post(
-                "/v1/jobs", json=_chat_body(max_tokens=256), headers=self.auth
+                "/v1/jobs", json=_chat_body(max_tokens=256)
             )
             self.assertEqual(resp.status_code, 202)
             submit = resp.json()
@@ -330,14 +319,14 @@ class TestWorkerJobs(WorkerAPITestCase):
         with patch.object(
             worker_api._ollama, "chat", new=AsyncMock(side_effect=OllamaError("model crash"))
         ):
-            submit = self.client.post("/v1/jobs", json=_chat_body(), headers=self.auth).json()
+            submit = self.client.post("/v1/jobs", json=_chat_body()).json()
             failed = self._wait_job(submit["job_id"])
         self.assertEqual(failed["status"], "failed")
         self.assertIn("model crash", failed["error"])
         self.assertIsNone(failed["response"])
 
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value="not json")):
-            submit = self.client.post("/v1/jobs", json=_chat_body(), headers=self.auth).json()
+            submit = self.client.post("/v1/jobs", json=_chat_body()).json()
             completed = self._wait_job(submit["job_id"])
         self.assertEqual(completed["status"], "completed")
         self.assertEqual(completed["response"]["status"], "needs_revision")
@@ -346,7 +335,7 @@ class TestWorkerJobs(WorkerAPITestCase):
         raw = "x" * 2500
         with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value=raw)):
             submit = self.client.post(
-                "/v1/jobs", json=_chat_body(response_format="text"), headers=self.auth
+                "/v1/jobs", json=_chat_body(response_format="text")
             ).json()
             text_job = self._wait_job(submit["job_id"])
         self.assertEqual(text_job["response"]["status"], "completed")
@@ -358,7 +347,7 @@ class TestWorkerJobs(WorkerAPITestCase):
         chat_mock = AsyncMock(return_value='{"summary": "should not run"}')
         with patch.object(worker_api._ollama, "chat", new=chat_mock):
             submit = self.client.post(
-                "/v1/jobs", json=_chat_body(request_id="req-cancel"), headers=self.auth
+                "/v1/jobs", json=_chat_body(request_id="req-cancel")
             ).json()
             job = self._wait_job(submit["job_id"])
         self.assertEqual(job["status"], "completed")
@@ -366,10 +355,12 @@ class TestWorkerJobs(WorkerAPITestCase):
         self.assertIn("cancelled", job["response"]["summary"])
         chat_mock.assert_not_awaited()
 
-    def test_jobs_require_auth_and_unknown_job_returns_404(self) -> None:
-        self.assertEqual(self.client.post("/v1/jobs", json=_chat_body()).status_code, 401)
-        self.assertEqual(self.client.get("/v1/jobs/job-missing").status_code, 401)
-        resp = self.client.get("/v1/jobs/job-missing", headers=self.auth)
+    def test_jobs_are_public_and_unknown_job_returns_404(self) -> None:
+        with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value='{"summary": "ok"}')):
+            submit = self.client.post("/v1/jobs", json=_chat_body())
+        self.assertEqual(submit.status_code, 202)
+        self._wait_job(submit.json()["job_id"])
+        resp = self.client.get("/v1/jobs/job-missing")
         self.assertEqual(resp.status_code, 404)
         self.assertIn("not found", resp.json()["detail"].lower())
 
