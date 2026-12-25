@@ -1,0 +1,278 @@
+name: Distributed Model Workers
+
+on:
+  workflow_dispatch:
+    inputs:
+      worker_minutes:
+        description: "Worker lifetime in minutes (max 350 to leave cleanup buffer)"
+        required: true
+        default: "300"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: distributed-model-workers-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: models-list
+  RELEASE_TITLE: "models list"
+
+jobs:
+  init:
+    name: Create/Recreate "models list" Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        # Pin to a reviewed full commit SHA before production use.
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        # Pin to a reviewed full commit SHA before production use.
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Create/recreate release with empty JSON body "{}"
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          if [ -z "${PAT_TOKEN}" ]; then
+            echo "ERROR: PAT_TOKEN secret is required."
+            exit 1
+          fi
+          python -m server.github_release init
+
+  models:
+    name: ${{ matrix.model_key }} (${{ matrix.worker_id }}) - ${{ matrix.model }}
+    needs: init
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          - model_key: model_1
+            worker_id: architect
+            role: architect
+            model: qwen2.5-coder:7b-instruct-q4_K_M
+          - model_key: model_2
+            worker_id: developer
+            role: developer
+            model: qwen2.5-coder:7b-instruct-q4_K_M
+          - model_key: model_3
+            worker_id: debugger
+            role: debugger
+            model: qwen2.5-coder:3b-instruct-q4_K_M
+          - model_key: model_4
+            worker_id: worker
+            role: worker
+            model: qwen2.5-coder:3b-instruct-q4_K_M
+          - model_key: model_5
+            worker_id: reviewer
+            role: reviewer
+            model: qwen2.5-coder:3b-instruct-q4_K_M
+          - model_key: model_6
+            worker_id: tester
+            role: tester
+            model: qwen2.5-coder:3b-instruct-q4_K_M
+
+    env:
+      MODEL_KEY: ${{ matrix.model_key }}
+      WORKER_ID: ${{ matrix.worker_id }}
+      WORKER_ROLE: ${{ matrix.role }}
+      OLLAMA_MODEL: ${{ matrix.model }}
+      OLLAMA_HOST: 127.0.0.1:11434
+      WORKER_HOST: 127.0.0.1
+      WORKER_PORT: "8000"
+      WORKER_MINUTES: ${{ inputs.worker_minutes }}
+
+    steps:
+      - name: Checkout repository
+        # Pin to a reviewed full commit SHA before production use.
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        # Pin to a reviewed full commit SHA before production use.
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[server]"
+
+      - name: Install Ollama and pull assigned model
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve > /tmp/ollama.log 2>&1 &
+          echo $! > /tmp/ollama.pid
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:11434/api/tags > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          START_TS=$(date +%s)
+          ollama pull "${OLLAMA_MODEL}"
+          END_TS=$(date +%s)
+          echo "Model pull completed in $((END_TS - START_TS))s"
+
+      - name: Install cloudflared
+        run: |
+          curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /tmp/cloudflared
+          chmod +x /tmp/cloudflared
+          /tmp/cloudflared --version
+
+      - name: Validate WORKER_TOKEN and start worker API
+        env:
+          WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+        run: |
+          if [ -z "${WORKER_TOKEN}" ]; then
+            echo "ERROR: WORKER_TOKEN secret is required so the client CLI can authenticate."
+            exit 1
+          fi
+          echo "::add-mask::${WORKER_TOKEN}"
+
+          python -m uvicorn server.worker_api:app \
+            --host "${WORKER_HOST}" \
+            --port "${WORKER_PORT}" \
+            --log-level warning \
+            > /tmp/worker_api.log 2>&1 &
+          echo $! > /tmp/worker_api.pid
+
+          HEALTHY=0
+          for i in $(seq 1 30); do
+            if curl -sf "http://${WORKER_HOST}:${WORKER_PORT}/health" | python -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="ok" and d.get("ollama",{}).get("model_loaded") else 1)' 2>/dev/null; then
+              echo "Worker API and model are healthy on loopback."
+              HEALTHY=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "${HEALTHY}" -ne 1 ]; then
+            echo "ERROR: Worker API did not report healthy/model_loaded in time."
+            exit 1
+          fi
+
+      - name: Start Cloudflare Quick Tunnel and register URL in "models list" release
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          /tmp/cloudflared tunnel --url "http://${WORKER_HOST}:${WORKER_PORT}" \
+            --no-autoupdate \
+            > /tmp/cloudflared.log 2>&1 &
+          echo $! > /tmp/cloudflared.pid
+
+          TUNNEL_URL="$(python - << 'EOF'
+          import sys
+          from pathlib import Path
+          from server.tunnel import wait_for_tunnel_url
+
+          url = wait_for_tunnel_url(Path("/tmp/cloudflared.log"), timeout_seconds=60)
+          if not url:
+              print("", end="")
+              sys.exit(1)
+          print(url, end="")
+          EOF
+          )"
+
+          if [ -z "${TUNNEL_URL}" ]; then
+            echo "Failed to discover Cloudflare Quick Tunnel URL."
+            exit 1
+          fi
+
+          echo "TUNNEL_URL=${TUNNEL_URL}" >> "${GITHUB_ENV}"
+
+          TUNNEL_OK=0
+          for i in $(seq 1 20); do
+            if curl -sf "${TUNNEL_URL}/health" | python -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="ok" and d.get("ollama",{}).get("model_loaded") else 1)' 2>/dev/null; then
+              echo "Public health check succeeded for ${MODEL_KEY} (${WORKER_ID})."
+              TUNNEL_OK=1
+              break
+            fi
+            sleep 2
+          done
+          if [ "${TUNNEL_OK}" -ne 1 ]; then
+            echo "ERROR: Public tunnel health check did not pass."
+            exit 1
+          fi
+
+          if [ -z "${PAT_TOKEN}" ]; then
+            echo "ERROR: PAT_TOKEN secret is required to update the 'models list' release."
+            exit 1
+          fi
+
+          TUNNEL_URL="${TUNNEL_URL}" python -m server.github_release register
+
+      - name: Keep worker alive
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          MAX_MINUTES=350
+          REQ_MINUTES="${WORKER_MINUTES:-300}"
+          if ! [[ "${REQ_MINUTES}" =~ ^[0-9]+$ ]]; then
+            REQ_MINUTES=300
+          fi
+          if [ "${REQ_MINUTES}" -gt "${MAX_MINUTES}" ]; then
+            REQ_MINUTES="${MAX_MINUTES}"
+          fi
+          echo "Keeping ${MODEL_KEY} (${WORKER_ID}) alive for up to ${REQ_MINUTES} minute(s)."
+          DEADLINE=$(( $(date +%s) + REQ_MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "${DEADLINE}" ]; do
+            if ! kill -0 "$(cat /tmp/worker_api.pid)" 2>/dev/null; then
+              echo "Worker API exited unexpectedly."
+              exit 1
+            fi
+            if ! kill -0 "$(cat /tmp/cloudflared.pid)" 2>/dev/null; then
+              echo "cloudflared exited unexpectedly."
+              exit 1
+            fi
+            TUNNEL_URL="${TUNNEL_URL}" python -m server.github_release heartbeat || true
+            sleep 30
+          done
+
+      - name: Cleanup local services
+        if: always()
+        run: |
+          for pidfile in /tmp/cloudflared.pid /tmp/worker_api.pid /tmp/ollama.pid; do
+            if [ -f "${pidfile}" ]; then
+              kill "$(cat "${pidfile}")" 2>/dev/null || true
+              rm -f "${pidfile}"
+            fi
+          done
+          echo "Worker ${MODEL_KEY} (${WORKER_ID}) stopped cleanly."
+
+  cleanup:
+    name: Reset "models list" Release to "{}"
+    needs: [init, models]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        # Pin to a reviewed full commit SHA before production use.
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        # Pin to a reviewed full commit SHA before production use.
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Reset release description to "{}"
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          if [ -z "${PAT_TOKEN}" ]; then
+            echo "ERROR: PAT_TOKEN secret is required to reset the release."
+            exit 1
+          fi
+          python -m server.github_release reset

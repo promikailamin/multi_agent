@@ -1,0 +1,51 @@
+roles:
+  architect:
+    worker_id: architect
+    display_name: "Chief Architect"
+    model: "qwen2.5-coder:7b-instruct-q4_K_M"
+    prompt_file: "prompts/architect.md"
+    responsibilities:
+      - "Understand the request and inspect the project map"
+      - "Plan tasks with dependencies and acceptance criteria"
+      - "Assign explicit file ownership to prevent conflicts"
+      - "Resolve conflicts and make final integration decisions"
+  developer:
+    worker_id: developer
+    display_name: "Senior Developer"
+    model: "qwen2.5-coder:7b-instruct-q4_K_M"
+    prompt_file: "prompts/developer.md"
+    responsibilities:
+      - "Implement primary and complex features"
+      - "Respect existing architecture and code style"
+  debugger:
+    worker_id: debugger
+    display_name: "Debugging Engineer"
+    model: "qwen2.5-coder:3b-instruct-q4_K_M"
+    prompt_file: "prompts/debugger.md"
+    responsibilities:
+      - "Diagnose errors from actual build and test logs"
+      - "Propose minimal targeted fixes"
+  worker:
+    worker_id: worker
+    display_name: "Independent Developer"
+    model: "qwen2.5-coder:3b-instruct-q4_K_M"
+    prompt_file: "prompts/worker.md"
+    responsibilities:
+      - "Implement isolated modules, utilities, and smaller tasks"
+      - "Respect API contracts from the Architect"
+  reviewer:
+    worker_id: reviewer
+    display_name: "Code Auditor"
+    model: "qwen2.5-coder:3b-instruct-q4_K_M"
+    prompt_file: "prompts/reviewer.md"
+    responsibilities:
+      - "Review actual diffs for correctness, security, and regressions"
+      - "Report findings by severity with file and line references"
+  tester:
+    worker_id: tester
+    display_name: "Testing Engineer"
+    model: "qwen2.5-coder:3b-instruct-q4_K_M"
+    prompt_file: "prompts/tester.md"
+    responsibilities:
+      - "Design tests from acceptance criteria"
+      - "Inspect coverage gaps and propose regression tests"

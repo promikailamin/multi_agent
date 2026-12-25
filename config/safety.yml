@@ -1,0 +1,81 @@
+inspection:
+  max_file_bytes: 200000
+  max_context_tokens: 24000
+  default_exclusions:
+    - ".git/"
+    - ".github/"
+    - ".agent/"
+    - "node_modules/"
+    - "vendor/"
+    - "build/"
+    - "dist/"
+    - "target/"
+    - "out/"
+    - ".gradle/"
+    - ".idea/"
+    - "__pycache__/"
+    - ".venv/"
+    - "venv/"
+    - "coverage/"
+    - "*.lock"
+    - "*.min.js"
+    - "*.map"
+    - "*.class"
+    - "*.jar"
+    - "*.aar"
+    - "*.apk"
+    - "*.aab"
+    - "*.so"
+    - "*.dll"
+    - "*.exe"
+    - "*.bin"
+    - "*.zip"
+    - "*.7z"
+    - "*.tar"
+    - "*.gz"
+    - "*.png"
+    - "*.jpg"
+    - "*.jpeg"
+    - "*.webp"
+    - "*.mp4"
+    - "*.pdf"
+    - ".env"
+    - ".env.*"
+
+file_operations:
+  require_approval_for_delete: true
+  require_approval_for_overwrite: true
+  protected_paths:
+    - ".git/"
+    - ".agent/"
+    - ".env"
+    - ".env.*"
+
+commands:
+  default_mode: "allow_all"
+  require_approval_for_shell: false
+  enforce_allowlist: false
+  timeout_seconds: 120
+  max_output_bytes: 65536
+  allowlist:
+    - "python -m pytest"
+    - "python -m unittest"
+    - "python -m compileall"
+    - "python3 -m pytest"
+    - "python3 -m unittest"
+    - "python3 -m compileall"
+    - "npm test"
+    - "npm run build"
+    - "cargo test"
+    - "cargo check"
+    - "go test ./..."
+    - "mvn test"
+    - "gradle test"
+    - "cmake --build build"
+    - "ctest --test-dir build"
+
+orchestrator:
+  max_parallel_tasks: 2
+  max_repair_attempts: 2
+  max_json_retries: 1
+  apply_mode: "review"
