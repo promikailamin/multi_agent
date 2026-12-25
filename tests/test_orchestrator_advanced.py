@@ -439,6 +439,89 @@ class TestOrchestratorStagingPolicies(unittest.TestCase):
             self.assertEqual(first.acceptance_criteria, ["works"])
             self.assertEqual(first.base_commit, "abc123")
 
+    def test_plan_parser_flattens_nested_worker_groups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root)
+            orch = Orchestrator(cfg, worker_client=MagicMock())
+            resp = WorkerResponse(
+                worker_id="architect",
+                task_id="plan-001",
+                status="completed",
+                tasks=[
+                    {
+                        "worker_id": "worker1",
+                        "task_id": "task1",
+                        "status": "pending",
+                        "summary": "Fix calculator module",
+                        "tasks": [
+                            {
+                                "description": "Fix add function.",
+                                "files_to_edit": ["bug_hunt/calculator.py"],
+                            },
+                            {
+                                "description": "Fix average function.",
+                                "files_to_edit": ["./bug_hunt/calculator.py"],
+                                "commands_to_run": ["python3 -m pytest -q"],
+                            },
+                        ],
+                    },
+                    {
+                        "worker_id": "developer1",
+                        "task_id": "task2",
+                        "summary": "Fix text module",
+                        "tasks": [
+                            {
+                                "description": "Fix CSV parsing.",
+                                "files_to_edit": ["bug_hunt/text_utils.py"],
+                            }
+                        ],
+                    },
+                ],
+            )
+            plan = orch._parse_plan_from_response(resp, "fallback prompt", None)
+            self.assertEqual(len(plan.tasks), 2)
+            first, second = plan.tasks
+            self.assertEqual(first.task_id, "task1")
+            self.assertEqual(first.title, "Fix calculator module")
+            self.assertEqual(first.assigned_worker, "worker")
+            self.assertEqual(first.owned_files, ["bug_hunt/calculator.py"])
+            self.assertIn("Fix add function.", first.description)
+            self.assertIn("Fix average function.", first.description)
+            self.assertIn("python3 -m pytest -q", first.description)
+            self.assertEqual(second.assigned_worker, "developer")
+            self.assertEqual(second.owned_files, ["bug_hunt/text_utils.py"])
+            self.assertNotEqual(first.description, "fallback prompt")
+
+    def test_dispatch_includes_test_files_as_read_only_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "tests").mkdir()
+            (root / "pkg" / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (root / "tests" / "test_mod.py").write_text(
+                "def test_value():\n    assert True\n", encoding="utf-8"
+            )
+            cfg = make_config(root)
+            client = MagicMock()
+            client.send_chat.return_value = worker_response()
+            orch = Orchestrator(cfg, worker_client=client)
+            snapshot = orch.inspector.inspect()
+            task = PlannedTask(
+                task_id="task-001",
+                title="Fix mod",
+                description="Fix the bug.",
+                assigned_worker="developer",
+                owned_files=["pkg/mod.py"],
+            )
+            orch._dispatch_task(task, snapshot)
+            kwargs = client.send_chat.call_args.kwargs
+            context = kwargs["project_context"]
+            paths = [f["path"] for f in context["relevant_files"]]
+            self.assertIn("pkg/mod.py", paths)
+            self.assertIn("tests/test_mod.py", paths)
+            self.assertEqual(kwargs["owned_files"], ["pkg/mod.py"])
+
     def test_plan_parser_sanitizes_unsafe_task_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

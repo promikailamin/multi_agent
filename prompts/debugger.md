@@ -42,3 +42,6 @@ Schema rules:
 - `"content"` MUST be the complete new file text. Never use a key named `"new_content"`, and never put just a path string in `files_to_edit`.
 - Prefer `files_to_edit` with complete corrected file content for bug fixes instead of hand-written unified diffs.
 - Keep all code outside the requested fix unchanged.
+- Edit only files listed in `owned_files` when that list is non-empty.
+- `project_context.relevant_files` may include read-only test files; treat them as the specification and do not edit them unless listed in `owned_files`.
+- For bug fixes, return the complete corrected content of each affected file; never use placeholder or commentary text in `content`.

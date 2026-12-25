@@ -65,6 +65,21 @@ def _load_prompt(role: str) -> str:
     return f"You are the {role} agent. Return valid JSON matching the worker response schema."
 
 
+def _is_test_file(path: str) -> bool:
+    """Identify test modules so implementation tasks receive the spec as context."""
+    rel = normalize_rel_path(path)
+    if not rel.endswith(".py"):
+        return False
+    parts = rel.split("/")
+    name = parts[-1]
+    return (
+        "tests" in parts
+        or "test" in parts
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
 def _extract_json_dict(raw_text: str) -> Optional[Dict[str, Any]]:
     text = raw_text.strip()
     if text.startswith("```"):
@@ -221,9 +236,95 @@ class Orchestrator:
         for idx, item in enumerate(raw_items, start=1):
             if not isinstance(item, dict):
                 continue
+
+            title = str(item.get("title") or f"Task {idx}")
+            description = str(item.get("description") or "").strip()
             assigned = item.get("assigned_worker", "developer")
+            owned_files_raw = _normalize_str_list(item.get("owned_files"))
+            acceptance_criteria = _normalize_str_list(item.get("acceptance_criteria"))
+
+            nested = item.get("tasks")
+            # Models frequently group sub-bullets under a per-worker object that
+            # has no top-level description. Flatten that variant so the real
+            # work items and owned files are not lost.
+            if (
+                isinstance(nested, list)
+                and nested
+                and all(isinstance(sub, dict) for sub in nested)
+                and not description
+            ):
+                subitems = [sub for sub in nested if isinstance(sub, dict)]
+                summary = str(item.get("summary") or item.get("title") or "").strip()
+                if summary:
+                    title = summary
+                description_lines: List[str] = []
+                for sub in subitems:
+                    text = str(
+                        sub.get("description")
+                        or sub.get("summary")
+                        or sub.get("title")
+                        or ""
+                    ).strip()
+                    if text and text not in description_lines:
+                        description_lines.append(text)
+                description = "\n".join(f"- {line}" for line in description_lines)
+
+                collected_files: List[str] = []
+                for source in [item, *subitems]:
+                    for key in (
+                        "owned_files",
+                        "files_to_edit",
+                        "files_to_create",
+                        "files_to_delete",
+                    ):
+                        value = source.get(key)
+                        if isinstance(value, str):
+                            collected_files.append(value)
+                        elif isinstance(value, list):
+                            for entry in value:
+                                if isinstance(entry, str):
+                                    collected_files.append(entry)
+                                elif isinstance(entry, dict):
+                                    path = entry.get("path") or entry.get("file_path")
+                                    if path:
+                                        collected_files.append(str(path))
+                owned_files_raw = []
+                for path in collected_files:
+                    normalized = normalize_rel_path(path)
+                    if normalized and normalized not in owned_files_raw:
+                        owned_files_raw.append(normalized)
+
+                collected_criteria: List[str] = []
+                for source in [item, *subitems]:
+                    for criterion in _normalize_str_list(source.get("acceptance_criteria")):
+                        if criterion not in collected_criteria:
+                            collected_criteria.append(criterion)
+                acceptance_criteria = collected_criteria
+
+                commands: List[str] = []
+                for source in [item, *subitems]:
+                    for command in _normalize_str_list(source.get("commands_to_run")):
+                        if command not in commands:
+                            commands.append(command)
+                if commands:
+                    description = (description + "\n" if description else "") + (
+                        "Run verification: " + "; ".join(commands)
+                    )
+
+                worker_hint = str(
+                    item.get("assigned_worker")
+                    or item.get("worker_id")
+                    or item.get("role")
+                    or ""
+                ).lower()
+                for role in ("debugger", "reviewer", "tester", "developer", "worker"):
+                    if role in worker_hint:
+                        assigned = role
+                        break
+
             if assigned not in valid_workers:
                 assigned = "developer"
+
             raw_id = str(item.get("task_id") or f"task-{idx:03d}")
             base_id = _sanitize_identifier(raw_id, f"task-{idx:03d}")
             task_id = base_id
@@ -235,15 +336,15 @@ class Orchestrator:
             parsed_tasks.append(
                 PlannedTask(
                     task_id=task_id,
-                    title=str(item.get("title") or f"Task {idx}"),
-                    description=str(item.get("description") or fallback_prompt),
+                    title=title,
+                    description=description or fallback_prompt,
                     assigned_worker=assigned,
                     depends_on=_normalize_str_list(item.get("depends_on")),
-                    owned_files=[normalize_rel_path(p) for p in _normalize_str_list(item.get("owned_files"))],
+                    owned_files=[normalize_rel_path(p) for p in owned_files_raw],
                     forbidden_files=[
                         normalize_rel_path(p) for p in _normalize_str_list(item.get("forbidden_files"))
                     ],
-                    acceptance_criteria=_normalize_str_list(item.get("acceptance_criteria")),
+                    acceptance_criteria=acceptance_criteria,
                     base_commit=base_commit,
                 )
             )
@@ -545,9 +646,14 @@ class Orchestrator:
     ) -> WorkerResponse:
         worker_cfg = self.config.workers.get(task.assigned_worker) or self.config.workers["developer"]
         extra_summary = f"Previous attempt failed validation: {task.last_error}" if task.last_error else ""
+        requested_files = list(task.owned_files)
+        if requested_files:
+            for rel_path in snapshot.files:
+                if _is_test_file(rel_path) and rel_path not in requested_files:
+                    requested_files.append(rel_path)
         ctx = self.context_builder.build_context(
             snapshot,
-            requested_files=task.owned_files or None,
+            requested_files=requested_files or None,
             extra_summary=extra_summary,
         )
         return self.worker_client.send_chat(

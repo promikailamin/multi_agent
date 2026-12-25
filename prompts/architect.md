@@ -52,3 +52,4 @@ Schema rules:
 - Every item in `tasks` MUST be an object with the keys shown above. Never put strings in `tasks`.
 - Distribute independent tasks across `"developer"` and `"worker"` instead of assigning every task to one worker.
 - `owned_files` MUST contain exact relative file paths owned by that task, and parallel tasks must not share files.
+- Put module-level tasks directly in `tasks`; do not nest worker groups or subtasks.
