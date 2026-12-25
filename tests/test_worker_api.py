@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -52,12 +54,16 @@ class WorkerAPITestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._env = patch.dict(os.environ, {"WORKER_TOKEN": self.token})
         self._env.start()
-        self.client = TestClient(worker_api.app)
+        self._client_ctx = TestClient(worker_api.app)
+        self.client = self._client_ctx.__enter__()
         self.auth = {"Authorization": f"Bearer {self.token}"}
         worker_api._cancelled_requests.clear()
+        worker_api._jobs.clear()
 
     def tearDown(self) -> None:
+        self._client_ctx.__exit__(None, None, None)
         worker_api._cancelled_requests.clear()
+        worker_api._jobs.clear()
         self._env.stop()
 
 
@@ -266,6 +272,153 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
         self.assertIn("Change x to 2", prompt)
         for key in ("worker_id", "files_to_edit", "commands_to_run", "needs_human_approval"):
             self.assertIn(key, prompt)
+
+
+class TestWorkerJobs(WorkerAPITestCase):
+    def _wait_job(self, job_id: str) -> dict:
+        deadline = time.monotonic() + 3.0
+        last: dict = {}
+        while time.monotonic() < deadline:
+            resp = self.client.get(f"/v1/jobs/{job_id}", headers=self.auth)
+            self.assertEqual(resp.status_code, 200, resp.text)
+            last = resp.json()
+            if last["status"] in {"completed", "failed", "cancelled"}:
+                return last
+            time.sleep(0.01)
+        self.fail(f"job did not finish in time: {last}")
+
+    def test_create_job_returns_queued_and_poll_completes_with_identity(self) -> None:
+        model_output = """```json
+        {
+          "request_id": "spoofed-request",
+          "worker_id": "spoofed-worker",
+          "task_id": "spoofed-task",
+          "status": "completed",
+          "summary": "Implemented through job API"
+        }
+        ```"""
+        captured = {}
+
+        async def fake_chat(messages, json_mode=True, max_tokens=None):
+            captured["messages"] = messages
+            captured["json_mode"] = json_mode
+            captured["max_tokens"] = max_tokens
+            return model_output
+
+        with patch.object(worker_api._ollama, "chat", new=AsyncMock(side_effect=fake_chat)):
+            resp = self.client.post(
+                "/v1/jobs", json=_chat_body(max_tokens=256), headers=self.auth
+            )
+            self.assertEqual(resp.status_code, 202)
+            submit = resp.json()
+            self.assertEqual(submit["status"], "queued")
+            self.assertTrue(submit["job_id"].startswith("job-"))
+            body = self._wait_job(submit["job_id"])
+
+        self.assertEqual(body["status"], "completed")
+        self.assertEqual(body["worker_id"], worker_api.WORKER_ID)
+        response = body["response"]
+        self.assertEqual(response["request_id"], "req-123")
+        self.assertEqual(response["worker_id"], worker_api.WORKER_ID)
+        self.assertEqual(response["task_id"], "task-001")
+        self.assertEqual(response["summary"], "Implemented through job API")
+        self.assertEqual(captured["json_mode"], True)
+        self.assertEqual(captured["max_tokens"], 256)
+        self.assertEqual([m["role"] for m in captured["messages"]], ["system", "user"])
+
+    def test_failed_job_reports_errors_and_invalid_or_text_responses(self) -> None:
+        with patch.object(
+            worker_api._ollama, "chat", new=AsyncMock(side_effect=OllamaError("model crash"))
+        ):
+            submit = self.client.post("/v1/jobs", json=_chat_body(), headers=self.auth).json()
+            failed = self._wait_job(submit["job_id"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("model crash", failed["error"])
+        self.assertIsNone(failed["response"])
+
+        with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value="not json")):
+            submit = self.client.post("/v1/jobs", json=_chat_body(), headers=self.auth).json()
+            completed = self._wait_job(submit["job_id"])
+        self.assertEqual(completed["status"], "completed")
+        self.assertEqual(completed["response"]["status"], "needs_revision")
+        self.assertIn("invalid structured JSON", completed["response"]["summary"])
+
+        raw = "x" * 2500
+        with patch.object(worker_api._ollama, "chat", new=AsyncMock(return_value=raw)):
+            submit = self.client.post(
+                "/v1/jobs", json=_chat_body(response_format="text"), headers=self.auth
+            ).json()
+            text_job = self._wait_job(submit["job_id"])
+        self.assertEqual(text_job["response"]["status"], "completed")
+        self.assertEqual(len(text_job["response"]["summary"]), 2000)
+        self.assertEqual(text_job["response"]["raw_output"], raw)
+
+    def test_cancelled_job_returns_rejected_without_calling_ollama(self) -> None:
+        worker_api._mark_cancelled("req-cancel")
+        chat_mock = AsyncMock(return_value='{"summary": "should not run"}')
+        with patch.object(worker_api._ollama, "chat", new=chat_mock):
+            submit = self.client.post(
+                "/v1/jobs", json=_chat_body(request_id="req-cancel"), headers=self.auth
+            ).json()
+            job = self._wait_job(submit["job_id"])
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(job["response"]["status"], "rejected")
+        self.assertIn("cancelled", job["response"]["summary"])
+        chat_mock.assert_not_awaited()
+
+    def test_jobs_require_auth_and_unknown_job_returns_404(self) -> None:
+        self.assertEqual(self.client.post("/v1/jobs", json=_chat_body()).status_code, 401)
+        self.assertEqual(self.client.get("/v1/jobs/job-missing").status_code, 401)
+        resp = self.client.get("/v1/jobs/job-missing", headers=self.auth)
+        self.assertEqual(resp.status_code, 404)
+        self.assertIn("not found", resp.json()["detail"].lower())
+
+    def test_job_registry_pruning_and_unexpected_job_errors(self) -> None:
+        worker_api._jobs.clear()
+        for job_id, job_status in (("a", "completed"), ("b", "failed"), ("c", "running")):
+            worker_api._jobs[job_id] = {
+                "job_id": job_id,
+                "status": job_status,
+                "worker_id": "worker",
+                "task_id": "task-001",
+                "response": None,
+                "error": None,
+            }
+        with patch.object(worker_api, "MAX_JOBS", 2):
+            worker_api._prune_jobs()
+        self.assertEqual(list(worker_api._jobs), ["b", "c"])
+
+        worker_api._jobs.clear()
+        for job_id in ("r1", "r2"):
+            worker_api._jobs[job_id] = {
+                "job_id": job_id,
+                "status": "running",
+                "worker_id": "worker",
+                "task_id": "task-001",
+                "response": None,
+                "error": None,
+            }
+        with patch.object(worker_api, "MAX_JOBS", 1):
+            worker_api._prune_jobs()
+        self.assertEqual(list(worker_api._jobs), ["r1", "r2"])
+
+        worker_api._jobs.clear()
+        worker_api._jobs["job-x"] = {
+            "job_id": "job-x",
+            "status": "queued",
+            "worker_id": "worker",
+            "task_id": "task-001",
+            "response": None,
+            "error": None,
+        }
+        request = worker_api.ChatRequest.model_validate(_chat_body())
+        with patch.object(
+            worker_api, "_perform_chat", new=AsyncMock(side_effect=RuntimeError("boom"))
+        ):
+            asyncio.run(worker_api._run_chat_job("job-x", request))
+        self.assertEqual(worker_api._jobs["job-x"]["status"], "failed")
+        self.assertIn("Unexpected worker error: boom", worker_api._jobs["job-x"]["error"])
+        asyncio.run(worker_api._run_chat_job("job-missing", request))
 
 
 if __name__ == "__main__":

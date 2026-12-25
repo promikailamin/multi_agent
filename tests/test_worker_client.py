@@ -179,9 +179,58 @@ class TestWorkerClientHealth(unittest.TestCase):
         self.assertEqual([h.status for h in results], ["ready", "unconfigured"])
 
 
+def _job_payload(
+    job_id: str = "job-1",
+    status: str = "queued",
+    response=None,
+    error=None,
+) -> dict:
+    return {
+        "job_id": job_id,
+        "status": status,
+        "worker_id": "architect",
+        "task_id": "task-001",
+        "response": response,
+        "error": error,
+    }
+
+
+def _job_handler(
+    response_payload=None,
+    *,
+    final_status: str = "completed",
+    error=None,
+    job_id: str = "job-1",
+    polls_before_done: int = 1,
+):
+    state = {"post": 0, "polls": 0, "payload": None, "auth": None, "urls": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["urls"].append(f"{request.method} {request.url}")
+        if request.method == "POST" and request.url.path == "/v1/jobs":
+            state["post"] += 1
+            state["payload"] = json.loads(request.content)
+            state["auth"] = request.headers.get("Authorization")
+            return httpx.Response(202, json=_job_payload(job_id, "queued"))
+        if request.method == "GET" and request.url.path == f"/v1/jobs/{job_id}":
+            state["polls"] += 1
+            if state["polls"] <= polls_before_done:
+                return httpx.Response(200, json=_job_payload(job_id, "running"))
+            if final_status == "completed":
+                return httpx.Response(
+                    200, json=_job_payload(job_id, "completed", response=response_payload)
+                )
+            return httpx.Response(
+                200, json=_job_payload(job_id, final_status, error=error)
+            )
+        return httpx.Response(404, text="not found")
+
+    return handler, state
+
+
 class TestWorkerClientChat(unittest.TestCase):
     def _send(self, endpoint: WorkerEndpointConfig | None = None, **overrides):
-        return WorkerClient(timeout_seconds=12.0).send_chat(
+        return WorkerClient(timeout_seconds=12.0, poll_interval_seconds=0.0).send_chat(
             endpoint=endpoint or _endpoint(),
             task_id=overrides.get("task_id", "task-001"),
             role=overrides.get("role", "architect"),
@@ -194,26 +243,22 @@ class TestWorkerClientChat(unittest.TestCase):
             extra=overrides.get("extra"),
         )
 
-    def test_send_chat_posts_authenticated_payload_and_parses_response(self) -> None:
-        captured = {}
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            captured["url"] = str(request.url)
-            captured["auth"] = request.headers.get("Authorization")
-            captured["payload"] = json.loads(request.content)
-            return httpx.Response(200, json=_worker_payload(summary="implemented"))
+    def test_send_chat_submits_job_polls_and_parses_response(self) -> None:
+        handler, state = _job_handler(_worker_payload(summary="implemented"))
 
         with mock_httpx_client(handler):
             result = self._send(owned_files=["app.py"], forbidden_files=["README.md"], extra={"k": "v"})
 
-        self.assertEqual(captured["url"], "https://worker.example.test/v1/chat")
-        self.assertEqual(captured["auth"], "Bearer secret-token")
-        self.assertEqual(captured["payload"]["role"], "architect")
-        self.assertEqual(captured["payload"]["task"]["description"], "do work")
-        self.assertEqual(captured["payload"]["task"]["owned_files"], ["app.py"])
-        self.assertEqual(captured["payload"]["task"]["forbidden_files"], ["README.md"])
-        self.assertEqual(captured["payload"]["task"]["extra"], {"k": "v"})
-        self.assertTrue(captured["payload"]["request_id"].startswith("req-"))
+        self.assertEqual(state["urls"][0], "POST https://worker.example.test/v1/jobs")
+        self.assertEqual(state["urls"][1], "GET https://worker.example.test/v1/jobs/job-1")
+        self.assertEqual(state["auth"], "Bearer secret-token")
+        self.assertEqual(state["payload"]["role"], "architect")
+        self.assertEqual(state["payload"]["task"]["description"], "do work")
+        self.assertEqual(state["payload"]["task"]["owned_files"], ["app.py"])
+        self.assertEqual(state["payload"]["task"]["forbidden_files"], ["README.md"])
+        self.assertEqual(state["payload"]["task"]["extra"], {"k": "v"})
+        self.assertTrue(state["payload"]["request_id"].startswith("req-"))
+        self.assertEqual(state["polls"], 2)
         self.assertEqual(result.summary, "implemented")
         self.assertEqual(result.task_id, "task-001")
 
@@ -262,28 +307,101 @@ class TestWorkerClientChat(unittest.TestCase):
         ), self.assertRaisesRegex(WorkerClientError, "Failed to contact worker"):
             self._send()
 
-    def test_invalid_schema_raises_validation_error(self) -> None:
+    def test_invalid_job_submission_and_invalid_schema(self) -> None:
         with mock_httpx_client(
-            lambda request: httpx.Response(200, json={"worker_id": "architect"})
-        ), self.assertRaisesRegex(WorkerClientError, "invalid schema"):
+            lambda request: httpx.Response(202, json={"status": "queued"})
+        ), self.assertRaisesRegex(WorkerClientError, "invalid job submission"):
+            self._send()
+
+        handler, _state = _job_handler({"worker_id": "architect"})
+        with mock_httpx_client(handler), self.assertRaisesRegex(
+            WorkerClientError, "invalid schema"
+        ):
             self._send()
 
     def test_identity_mismatch_is_rejected(self) -> None:
-        with mock_httpx_client(
-            lambda request: httpx.Response(200, json=_worker_payload(worker_id="developer"))
-        ), self.assertRaisesRegex(WorkerClientError, "identity mismatch"):
+        handler, _state = _job_handler(_worker_payload(worker_id="developer"))
+        with mock_httpx_client(handler), self.assertRaisesRegex(
+            WorkerClientError, "identity mismatch"
+        ):
             self._send()
-        with mock_httpx_client(
-            lambda request: httpx.Response(200, json=_worker_payload(task_id="other-task"))
-        ), self.assertRaisesRegex(WorkerClientError, "task mismatch"):
+
+        handler, _state = _job_handler(_worker_payload(task_id="other-task"))
+        with mock_httpx_client(handler), self.assertRaisesRegex(
+            WorkerClientError, "task mismatch"
+        ):
             self._send()
 
     def test_non_completed_worker_status_is_returned_for_orchestrator(self) -> None:
         payload = _worker_payload(status="needs_revision", summary="bad output")
-        with mock_httpx_client(lambda request: httpx.Response(200, json=payload)):
+        handler, _state = _job_handler(payload)
+        with mock_httpx_client(handler):
             result = self._send()
         self.assertEqual(result.status, "needs_revision")
         self.assertEqual(result.summary, "bad output")
+
+    def test_job_failures_missing_response_and_unexpected_status(self) -> None:
+        handler, _state = _job_handler(final_status="failed", error="model crash", polls_before_done=0)
+        with mock_httpx_client(handler), self.assertRaisesRegex(
+            WorkerClientError, "job job-1 failed: model crash"
+        ):
+            self._send()
+
+        handler, _state = _job_handler(final_status="cancelled", polls_before_done=0)
+        with mock_httpx_client(handler), self.assertRaisesRegex(
+            WorkerClientError, "job job-1 cancelled"
+        ):
+            self._send()
+
+        handler, _state = _job_handler(
+            response_payload=None, final_status="completed", polls_before_done=0
+        )
+        with mock_httpx_client(handler), self.assertRaisesRegex(
+            WorkerClientError, "completed without a response"
+        ):
+            self._send()
+
+        handler, _state = _job_handler(
+            response_payload=None, final_status="weird", polls_before_done=0
+        )
+        with mock_httpx_client(handler), self.assertRaisesRegex(
+            WorkerClientError, "unexpected status 'weird'"
+        ):
+            self._send()
+
+        def malformed_state_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and request.url.path == "/v1/jobs":
+                return httpx.Response(202, json=_job_payload("job-1", "queued"))
+            return httpx.Response(200, json=[])
+
+        with mock_httpx_client(malformed_state_handler), self.assertRaisesRegex(
+            WorkerClientError, "invalid job status"
+        ):
+            self._send()
+
+    def test_polling_timeout_reports_job_id(self) -> None:
+        handler, _state = _job_handler(polls_before_done=999)
+        with mock_httpx_client(handler), patch(
+            "client.worker_client.time.monotonic", side_effect=[0.0, 13.0]
+        ), self.assertRaisesRegex(WorkerClientError, "timed out after 12.0s waiting for job job-1"):
+            self._send()
+
+    def test_legacy_worker_falls_back_to_sync_chat(self) -> None:
+        for missing_code in (404, 405):
+            seen = []
+
+            def handler(request: httpx.Request, code: int = missing_code) -> httpx.Response:
+                seen.append(f"{request.method} {request.url.path}")
+                if request.url.path == "/v1/jobs":
+                    return httpx.Response(code, text="no jobs endpoint")
+                if request.url.path == "/v1/chat":
+                    return httpx.Response(200, json=_worker_payload(summary="legacy"))
+                return httpx.Response(404)
+
+            with self.subTest(code=missing_code), mock_httpx_client(handler):
+                result = self._send()
+            self.assertEqual(result.summary, "legacy")
+            self.assertEqual(seen, ["POST /v1/jobs", "POST /v1/chat"])
 
 
 if __name__ == "__main__":

@@ -53,6 +53,8 @@ Trigger `.github/workflows/models.yml` via **Actions → Distributed Model Worke
 
 Each worker monitors its `cloudflared` process while waiting for a Quick Tunnel URL, retries public `/health` checks until the worker and model are ready, and starts up to three fresh tunnels if a tunnel fails. The worker URL is registered only after the public health check succeeds.
 
+CPU-only 7B generations can take several minutes, so the worker API queues inference as background jobs (`POST /v1/jobs`, then authenticated polling via `GET /v1/jobs/{job_id}`). The client polls until completion, avoiding Cloudflare's 100-second proxy timeout while waiting up to 15 minutes per request.
+
 ### 4. Configure the client CLI
 
 Auto-discover the six worker URLs from the `models list` release:

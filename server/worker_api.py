@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 from collections import OrderedDict
 from typing import Any, Dict
 
@@ -17,6 +18,7 @@ from server.ollama_client import OllamaClient, OllamaError
 from server.schemas import (
     CancelRequest,
     CancelResponse,
+    ChatJobStatus,
     ChatRequest,
     ValidateRequest,
     ValidateResponse,
@@ -27,6 +29,7 @@ from server.schemas import (
 MAX_REQUEST_BYTES = int(os.environ.get("MAX_REQUEST_BYTES", str(2 * 1024 * 1024)))
 MAX_CONCURRENCY = int(os.environ.get("MAX_CONCURRENCY", "1"))
 MAX_CANCELLED_IDS = 1000
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "200"))
 WORKER_ID = os.environ.get("WORKER_ID", "worker")
 WORKER_ROLE = os.environ.get("WORKER_ROLE", WORKER_ID)
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5-coder:3b-instruct-q4_K_M")
@@ -35,6 +38,7 @@ OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
 app = FastAPI(title="Distributed Coding Agent Worker API", version="0.1.0")
 _semaphore = asyncio.Semaphore(max(1, MAX_CONCURRENCY))
 _cancelled_requests: "OrderedDict[str, None]" = OrderedDict()
+_jobs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 _ollama = OllamaClient(base_url=OLLAMA_HOST, model=OLLAMA_MODEL)
 
 
@@ -193,47 +197,17 @@ async def cancel_request(
     )
 
 
-@app.post("/v1/chat", response_model=WorkerResponse)
-async def chat(
-    req: ChatRequest,
-    _token: str = Depends(verify_bearer_token),
-) -> WorkerResponse:
-    if _consume_cancelled(req.request_id):
-        return WorkerResponse(
-            request_id=req.request_id,
-            worker_id=WORKER_ID,
-            task_id=req.task_id,
-            status="rejected",
-            summary="Request was cancelled before inference started.",
-        )
+def _cancelled_response(req: ChatRequest, reason: str) -> WorkerResponse:
+    return WorkerResponse(
+        request_id=req.request_id,
+        worker_id=WORKER_ID,
+        task_id=req.task_id,
+        status="rejected",
+        summary=f"Request was cancelled {reason}.",
+    )
 
-    messages = []
-    if req.system_prompt:
-        messages.append({"role": "system", "content": req.system_prompt})
-    messages.append({"role": "user", "content": _build_user_prompt(req)})
 
-    async with _semaphore:
-        # Re-check cancellation in case /v1/cancel arrived while queued for the semaphore.
-        if _consume_cancelled(req.request_id):
-            return WorkerResponse(
-                request_id=req.request_id,
-                worker_id=WORKER_ID,
-                task_id=req.task_id,
-                status="rejected",
-                summary="Request was cancelled while waiting in queue.",
-            )
-        try:
-            raw_content = await _ollama.chat(
-                messages=messages,
-                json_mode=(req.response_format == "json"),
-                max_tokens=req.max_tokens,
-            )
-        except OllamaError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=str(exc),
-            ) from exc
-
+def _parse_chat_result(req: ChatRequest, raw_content: str) -> WorkerResponse:
     if req.response_format == "text":
         return WorkerResponse(
             request_id=req.request_id,
@@ -262,3 +236,117 @@ async def chat(
             risks=[str(exc)],
             raw_output=raw_content[:4000],
         )
+
+
+async def _perform_chat(req: ChatRequest) -> WorkerResponse:
+    if _consume_cancelled(req.request_id):
+        return _cancelled_response(req, "before inference started")
+
+    messages = []
+    if req.system_prompt:
+        messages.append({"role": "system", "content": req.system_prompt})
+    messages.append({"role": "user", "content": _build_user_prompt(req)})
+
+    async with _semaphore:
+        # Re-check cancellation in case /v1/cancel arrived while queued for the semaphore.
+        if _consume_cancelled(req.request_id):
+            return _cancelled_response(req, "while waiting in queue")
+        raw_content = await _ollama.chat(
+            messages=messages,
+            json_mode=(req.response_format == "json"),
+            max_tokens=req.max_tokens,
+        )
+    return _parse_chat_result(req, raw_content)
+
+
+def _job_snapshot(job: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "worker_id": job["worker_id"],
+        "task_id": job["task_id"],
+        "response": job["response"],
+        "error": job["error"],
+    }
+
+
+def _prune_jobs() -> None:
+    while len(_jobs) > MAX_JOBS:
+        finished_id = next(
+            (
+                job_id
+                for job_id, job in _jobs.items()
+                if job["status"] in {"completed", "failed", "cancelled"}
+            ),
+            None,
+        )
+        if finished_id is None:
+            break
+        del _jobs[finished_id]
+
+
+async def _run_chat_job(job_id: str, req: ChatRequest) -> None:
+    job = _jobs.get(job_id)
+    if job is None:
+        return
+    job["status"] = "running"
+    try:
+        response = await _perform_chat(req)
+    except OllamaError as exc:
+        job["status"] = "failed"
+        job["error"] = str(exc)
+    except Exception as exc:  # Keep jobs from getting stuck in a running state.
+        job["status"] = "failed"
+        job["error"] = f"Unexpected worker error: {exc}"
+    else:
+        job["response"] = response.model_dump()
+        job["status"] = "completed"
+
+
+@app.post("/v1/jobs", response_model=ChatJobStatus, status_code=status.HTTP_202_ACCEPTED)
+async def create_chat_job(
+    req: ChatRequest,
+    _token: str = Depends(verify_bearer_token),
+) -> ChatJobStatus:
+    """Queue an inference request so Cloudflare never waits on a multi-minute CPU generation."""
+    job_id = f"job-{uuid.uuid4().hex[:12]}"
+    job: Dict[str, Any] = {
+        "job_id": job_id,
+        "status": "queued",
+        "worker_id": WORKER_ID,
+        "task_id": req.task_id,
+        "response": None,
+        "error": None,
+    }
+    _jobs[job_id] = job
+    _prune_jobs()
+    job["task"] = asyncio.create_task(_run_chat_job(job_id, req))
+    return ChatJobStatus(**_job_snapshot(job))
+
+
+@app.get("/v1/jobs/{job_id}", response_model=ChatJobStatus)
+async def get_chat_job(
+    job_id: str,
+    _token: str = Depends(verify_bearer_token),
+) -> ChatJobStatus:
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Job not found or expired.",
+        )
+    return ChatJobStatus(**_job_snapshot(job))
+
+
+@app.post("/v1/chat", response_model=WorkerResponse)
+async def chat(
+    req: ChatRequest,
+    _token: str = Depends(verify_bearer_token),
+) -> WorkerResponse:
+    try:
+        return await _perform_chat(req)
+    except OllamaError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc

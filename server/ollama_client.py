@@ -17,7 +17,7 @@ class OllamaClient:
         self,
         base_url: Optional[str] = None,
         model: Optional[str] = None,
-        timeout_seconds: float = 300.0,
+        timeout_seconds: float = 900.0,
     ) -> None:
         raw_host = base_url or os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
         if not raw_host.startswith(("http://", "https://")):

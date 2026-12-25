@@ -28,6 +28,15 @@ class TaskSpec(BaseModel):
     extra: Dict[str, Any] = Field(default_factory=dict)
 
 
+class ChatJobStatus(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
+    worker_id: str
+    task_id: str
+    response: Optional[WorkerResponse] = None
+    error: Optional[str] = None
+
+
 class ChatRequest(BaseModel):
     request_id: str
     task_id: str

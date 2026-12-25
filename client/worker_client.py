@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -17,8 +18,39 @@ class WorkerClientError(RuntimeError):
 
 
 class WorkerClient:
-    def __init__(self, timeout_seconds: float = 300.0) -> None:
+    def __init__(self, timeout_seconds: float = 900.0, poll_interval_seconds: float = 2.0) -> None:
         self.timeout_seconds = timeout_seconds
+        self.poll_interval_seconds = poll_interval_seconds
+
+    @staticmethod
+    def _check_auth(resp: httpx.Response, worker_id: str) -> None:
+        if resp.status_code in {401, 403}:
+            raise WorkerClientError(
+                f"Authentication failed for worker '{worker_id}' (HTTP {resp.status_code})."
+            )
+
+    @staticmethod
+    def _validate_worker_response(
+        raw: Any,
+        endpoint: WorkerEndpointConfig,
+        task_id: str,
+    ) -> WorkerResponse:
+        try:
+            parsed = WorkerResponse.model_validate(raw)
+        except ValidationError as exc:
+            raise WorkerClientError(
+                f"Worker '{endpoint.worker_id}' returned invalid schema: {exc}"
+            ) from exc
+
+        if parsed.worker_id != endpoint.worker_id:
+            raise WorkerClientError(
+                f"Worker identity mismatch: expected '{endpoint.worker_id}', got '{parsed.worker_id}'."
+            )
+        if parsed.task_id != task_id:
+            raise WorkerClientError(
+                f"Worker task mismatch: expected '{task_id}', got '{parsed.task_id}'."
+            )
+        return parsed
 
     def check_health(self, endpoint: WorkerEndpointConfig) -> WorkerHealth:
         if not endpoint.url:
@@ -140,20 +172,75 @@ class WorkerClient:
             },
             "response_format": "json",
         }
-        headers = {
+        auth_headers = {"Authorization": f"Bearer {endpoint.token}"}
+        post_headers = {
             "Authorization": f"Bearer {endpoint.token}",
             "Content-Type": "application/json",
         }
+        raw: Any = None
 
         try:
             with httpx.Client(timeout=self.timeout_seconds) as client:
-                resp = client.post(f"{endpoint.url}/v1/chat", json=payload, headers=headers)
-                if resp.status_code in {401, 403}:
-                    raise WorkerClientError(
-                        f"Authentication failed for worker '{endpoint.worker_id}' (HTTP {resp.status_code})."
+                # Submit an asynchronous job first. CPU-only 7B generations can
+                # take several minutes, longer than Cloudflare's 100s proxy timeout.
+                submit = client.post(
+                    f"{endpoint.url}/v1/jobs", json=payload, headers=post_headers
+                )
+                if submit.status_code in {404, 405}:
+                    # Backwards compatibility with workers that only expose sync /v1/chat.
+                    legacy = client.post(
+                        f"{endpoint.url}/v1/chat", json=payload, headers=post_headers
                     )
-                resp.raise_for_status()
-                raw = resp.json()
+                    self._check_auth(legacy, endpoint.worker_id)
+                    legacy.raise_for_status()
+                    raw = legacy.json()
+                else:
+                    self._check_auth(submit, endpoint.worker_id)
+                    submit.raise_for_status()
+                    submission = submit.json()
+                    if not isinstance(submission, dict) or not isinstance(
+                        submission.get("job_id"), str
+                    ):
+                        raise WorkerClientError(
+                            f"Worker '{endpoint.worker_id}' returned an invalid job submission."
+                        )
+                    job_id = submission["job_id"]
+                    deadline = time.monotonic() + self.timeout_seconds
+
+                    while True:
+                        poll = client.get(
+                            f"{endpoint.url}/v1/jobs/{job_id}", headers=auth_headers
+                        )
+                        self._check_auth(poll, endpoint.worker_id)
+                        poll.raise_for_status()
+                        state = poll.json()
+                        if not isinstance(state, dict):
+                            raise WorkerClientError(
+                                f"Worker '{endpoint.worker_id}' returned an invalid job status."
+                            )
+                        job_status = state.get("status")
+                        if job_status == "completed":
+                            raw = state.get("response")
+                            if raw is None:
+                                raise WorkerClientError(
+                                    f"Worker '{endpoint.worker_id}' job {job_id} completed without a response."
+                                )
+                            break
+                        if job_status in {"failed", "cancelled"}:
+                            detail = state.get("error") or "no detail"
+                            raise WorkerClientError(
+                                f"Worker '{endpoint.worker_id}' job {job_id} {job_status}: {detail}"
+                            )
+                        if job_status not in {"queued", "running"}:
+                            raise WorkerClientError(
+                                f"Worker '{endpoint.worker_id}' job {job_id} returned unexpected status {job_status!r}."
+                            )
+                        if time.monotonic() >= deadline:
+                            raise WorkerClientError(
+                                f"Worker '{endpoint.worker_id}' timed out after {self.timeout_seconds}s waiting for job {job_id}."
+                            )
+                        if self.poll_interval_seconds > 0:
+                            time.sleep(self.poll_interval_seconds)
         except WorkerClientError:
             raise
         except httpx.TimeoutException as exc:
@@ -167,19 +254,4 @@ class WorkerClient:
         except Exception as exc:
             raise WorkerClientError(f"Failed to contact worker '{endpoint.worker_id}': {exc}") from exc
 
-        try:
-            parsed = WorkerResponse.model_validate(raw)
-        except ValidationError as exc:
-            raise WorkerClientError(
-                f"Worker '{endpoint.worker_id}' returned invalid schema: {exc}"
-            ) from exc
-
-        if parsed.worker_id != endpoint.worker_id:
-            raise WorkerClientError(
-                f"Worker identity mismatch: expected '{endpoint.worker_id}', got '{parsed.worker_id}'."
-            )
-        if parsed.task_id != task_id:
-            raise WorkerClientError(
-                f"Worker task mismatch: expected '{task_id}', got '{parsed.task_id}'."
-            )
-        return parsed
+        return self._validate_worker_response(raw, endpoint, task_id)
