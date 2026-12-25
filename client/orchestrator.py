@@ -239,7 +239,7 @@ class Orchestrator:
 
             title = str(item.get("title") or f"Task {idx}")
             description = str(item.get("description") or "").strip()
-            assigned = item.get("assigned_worker", "developer")
+            assigned = item.get("assigned_worker") or item.get("role") or "developer"
             owned_files_raw = _normalize_str_list(item.get("owned_files"))
             acceptance_criteria = _normalize_str_list(item.get("acceptance_criteria"))
 

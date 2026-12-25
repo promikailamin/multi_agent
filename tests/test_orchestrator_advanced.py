@@ -522,6 +522,24 @@ class TestOrchestratorStagingPolicies(unittest.TestCase):
             self.assertIn("tests/test_mod.py", paths)
             self.assertEqual(kwargs["owned_files"], ["pkg/mod.py"])
 
+    def test_plan_parser_accepts_role_field_for_assignment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = make_config(root)
+            orch = Orchestrator(cfg, worker_client=MagicMock())
+            resp = WorkerResponse(
+                worker_id="architect",
+                task_id="plan-001",
+                status="completed",
+                tasks=[
+                    {"task_id": "t1", "title": "One", "description": "d", "role": "worker"},
+                    {"task_id": "t2", "title": "Two", "description": "d", "role": "debugger"},
+                    {"task_id": "t3", "title": "Three", "description": "d", "role": "unknown"},
+                ],
+            )
+            plan = orch._parse_plan_from_response(resp, "fallback", None)
+            self.assertEqual([t.assigned_worker for t in plan.tasks], ["worker", "debugger", "developer"])
+
     def test_plan_parser_sanitizes_unsafe_task_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
