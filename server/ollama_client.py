@@ -60,8 +60,13 @@ class OllamaClient:
         }
         if json_mode:
             payload["format"] = "json"
+        options: Dict[str, Any] = {}
+        if json_mode:
+            options["temperature"] = 0
         if max_tokens is not None:
-            payload["options"] = {"num_predict": max_tokens}
+            options["num_predict"] = max_tokens
+        if options:
+            payload["options"] = options
 
         try:
             async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:

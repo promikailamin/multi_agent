@@ -204,6 +204,31 @@ def _cancelled_response(req: ChatRequest, reason: str) -> WorkerResponse:
     )
 
 
+def _normalize_response_status(value: Any) -> Any:
+    """Map common model status spellings onto the worker response enum."""
+    if not isinstance(value, str):
+        return value
+    normalized = value.strip().lower().replace("_", " ")
+    if normalized in {
+        "completed",
+        "complete",
+        "done",
+        "success",
+        "succeeded",
+        "ok",
+        "in progress",
+        "in-progress",
+    }:
+        return "completed"
+    if normalized in {"failed", "failure", "error"}:
+        return "failed"
+    if normalized in {"needs revision", "needs-revision", "revision"}:
+        return "needs_revision"
+    if normalized in {"rejected", "reject"}:
+        return "rejected"
+    return value
+
+
 def _parse_chat_result(req: ChatRequest, raw_content: str) -> WorkerResponse:
     if req.response_format == "text":
         return WorkerResponse(
@@ -221,6 +246,8 @@ def _parse_chat_result(req: ChatRequest, raw_content: str) -> WorkerResponse:
         parsed["request_id"] = req.request_id
         parsed["worker_id"] = WORKER_ID
         parsed["task_id"] = req.task_id
+        if "status" in parsed:
+            parsed["status"] = _normalize_response_status(parsed["status"])
         parsed.setdefault("raw_output", raw_content[:8000])
         return WorkerResponse.model_validate(parsed)
     except (ValueError, json.JSONDecodeError, ValidationError) as exc:

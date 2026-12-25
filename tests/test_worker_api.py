@@ -216,6 +216,26 @@ class TestWorkerChatAndCancel(WorkerAPITestCase):
         self.assertEqual(body["status"], "needs_revision")
         self.assertIn("invalid structured JSON", body["summary"])
 
+    def test_status_aliases_are_normalized_before_validation(self) -> None:
+        for raw_status, expected in (
+            ("in_progress", "completed"),
+            ("In Progress", "completed"),
+            ("done", "completed"),
+            ("failure", "failed"),
+            ("needs revision", "needs_revision"),
+            ("reject", "rejected"),
+        ):
+            with self.subTest(raw_status=raw_status):
+                raw = (
+                    '{"status": "' + raw_status + '", "summary": "ok", '
+                    '"tasks": [], "files_to_edit": []}'
+                )
+                with patch.object(
+                    worker_api._ollama, "chat", new=AsyncMock(return_value=raw)
+                ):
+                    resp = self.client.post("/v1/chat", json=_chat_body())
+                self.assertEqual(resp.json()["status"], expected)
+
     def test_text_response_mode_returns_truncated_summary_and_raw_output(self) -> None:
         raw = "x" * 2500
         captured = {}

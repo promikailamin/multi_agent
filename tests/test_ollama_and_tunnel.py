@@ -122,7 +122,7 @@ class TestOllamaClient(unittest.TestCase):
         self.assertEqual(captured["payload"]["messages"], messages)
         self.assertFalse(captured["payload"]["stream"])
         self.assertEqual(captured["payload"]["format"], "json")
-        self.assertEqual(captured["payload"]["options"], {"num_predict": 128})
+        self.assertEqual(captured["payload"]["options"], {"temperature": 0, "num_predict": 128})
 
     def test_chat_text_mode_and_default_options(self) -> None:
         captured = {}
