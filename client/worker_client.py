@@ -141,7 +141,6 @@ class WorkerClient:
         owned_files: Optional[List[str]] = None,
         forbidden_files: Optional[List[str]] = None,
         extra: Optional[Dict[str, Any]] = None,
-        max_tokens: Optional[int] = 1536,
     ) -> WorkerResponse:
         if not endpoint.url:
             raise WorkerClientError(f"Worker '{endpoint.worker_id}' has no configured URL.")
@@ -162,8 +161,6 @@ class WorkerClient:
             },
             "response_format": "json",
         }
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
         post_headers = {"Content-Type": "application/json"}
         raw: Any = None
 

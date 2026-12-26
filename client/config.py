@@ -67,6 +67,8 @@ class AgentConfig:
     default_exclusions: List[str] = field(default_factory=list)
     protected_paths: List[str] = field(default_factory=lambda: [".git/", ".agent/", ".env", ".env.*"])
     workers: Dict[str, WorkerEndpointConfig] = field(default_factory=dict)
+    # Settings for the interactive multi-agent engine (``engine:`` in YAML).
+    engine: Dict[str, Any] = field(default_factory=dict)
 
 
 _DOTENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -124,6 +126,10 @@ def _expand_env(value: str) -> str:
     if not value:
         return ""
     return os.path.expandvars(value).strip()
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
 
 
 def _load_yaml_file(path: Path) -> Dict[str, Any]:
@@ -212,6 +218,7 @@ def load_config(
             )
         ),
         workers=workers,
+        engine={**_as_dict(safety_data.get("engine")), **_as_dict(user_data.get("engine"))},
     )
 
 

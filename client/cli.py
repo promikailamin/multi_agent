@@ -18,9 +18,74 @@ def _make_orchestrator(project_root: str = ".") -> Orchestrator:
     return Orchestrator(cfg)
 
 
-@click.group()
-def main() -> None:
-    """Distributed multi-agent coding CLI (GitHub Actions + Ollama + Quick Tunnels)."""
+@click.group(invoke_without_command=True)
+@click.pass_context
+def main(ctx: click.Context) -> None:
+    """Distributed multi-agent coding CLI (GitHub Actions + Ollama + Quick Tunnels).
+
+    Run without a command to open the interactive shell.
+    """
+    if ctx.invoked_subcommand is None:
+        ctx.invoke(chat)
+
+
+def _make_shell(**kwargs):
+    from client.repl import Shell
+
+    try:
+        return Shell(**kwargs)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@main.command()
+@click.option("--root", default=".", show_default=True, help="Local project root directory.")
+@click.option("--repo", default="", help="owner/repo whose 'models list' release has the worker URLs (remembered).")
+@click.option("--session", "session_id", default="", help="Resume a session by id or list number.")
+@click.option("-c", "--continue", "continue_last", is_flag=True, help="Resume the most recent session.")
+@click.option("--yolo", is_flag=True, help="Never ask before changing files or running commands.")
+def chat(root: str, repo: str, session_id: str, continue_last: bool, yolo: bool) -> None:
+    """Interactive multi-agent shell."""
+    from client.repl import run_repl
+
+    run_repl(_make_shell(root=root, repo=repo, resume=session_id, continue_last=continue_last, yolo=yolo))
+
+
+@main.command("exec")
+@click.argument("prompt")
+@click.option("--root", default=".", show_default=True, help="Local project root directory.")
+@click.option("--repo", default="", help="owner/repo whose 'models list' release has the worker URLs (remembered).")
+@click.option("--session", "session_id", default="", help="Continue a session by id or list number.")
+@click.option("-c", "--continue", "continue_last", is_flag=True, help="Continue the most recent session.")
+@click.option("--plan", "plan_only", is_flag=True, help="Read-only: propose a plan without changing anything.")
+@click.option("--yolo", is_flag=True, help="Never ask before changing files or running commands.")
+def exec_command(
+    prompt: str, root: str, repo: str, session_id: str, continue_last: bool, plan_only: bool, yolo: bool
+) -> None:
+    """Run one request with the agent team, apply the changes, and exit."""
+    shell = _make_shell(root=root, repo=repo, resume=session_id, continue_last=continue_last, yolo=yolo)
+    shell.connect()
+    shell.mode = "plan" if plan_only else "build"
+    result = shell.submit(prompt)
+    shell.close()
+    if not result.ok:
+        sys.exit(1)
+
+
+@main.command()
+@click.option("--root", default=".", show_default=True, help="Local project root directory.")
+def models(root: str) -> None:
+    """Show every model the shell can use, with status and tier."""
+    shell = _make_shell(root=root)
+    shell.connect()
+    shell.models_table()
+
+
+@main.command()
+@click.option("--root", default=".", show_default=True, help="Local project root directory.")
+def sessions(root: str) -> None:
+    """List saved chat sessions."""
+    _make_shell(root=root).cmd_sessions("")
 
 
 @main.command()
