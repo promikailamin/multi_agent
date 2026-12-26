@@ -192,11 +192,7 @@ class Orchestrator:
             system_prompt=_load_prompt("architect"),
             project_context=context,
             task_description=(
-                "You are the Chief Architect. Plan only; do NOT implement code and do NOT edit files. "
-                "Return one JSON object with status exactly \"completed\" and put every requested "
-                "work item directly in the top-level 'tasks' array. Create one task for every "
-                "module/item explicitly listed in the request below; do not collapse them into one task.\n\n"
-                f"Request:\n{prompt}\n\n"
+                f"Create a structured task plan for this request:\n{prompt}\n"
                 "Return tasks inside the top-level JSON key 'tasks'."
             ),
             acceptance_criteria=[
@@ -243,7 +239,7 @@ class Orchestrator:
 
             title = str(item.get("title") or f"Task {idx}")
             description = str(item.get("description") or "").strip()
-            assigned = item.get("assigned_worker") or item.get("role") or "developer"
+            assigned = item.get("assigned_worker", "developer")
             owned_files_raw = _normalize_str_list(item.get("owned_files"))
             acceptance_criteria = _normalize_str_list(item.get("acceptance_criteria"))
 
