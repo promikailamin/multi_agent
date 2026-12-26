@@ -87,6 +87,11 @@ jobs:
       WORKER_ROLE: ${{ matrix.role }}
       OLLAMA_MODEL: ${{ matrix.model }}
       OLLAMA_HOST: 127.0.0.1:11434
+      # Ollama's default window is small and silently truncates long prompts.
+      OLLAMA_CONTEXT_LENGTH: "8192"
+      # Keep the model in memory between requests to avoid reload delays.
+      OLLAMA_KEEP_ALIVE: "24h"
+      OLLAMA_STREAM_TIMEOUT: "1800"
       WORKER_HOST: 127.0.0.1
       WORKER_PORT: "8000"
       WORKER_MINUTES: ${{ inputs.worker_minutes }}
