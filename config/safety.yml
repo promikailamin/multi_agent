@@ -79,3 +79,24 @@ orchestrator:
   max_repair_attempts: 2
   max_json_retries: 1
   apply_mode: "review"
+
+# Interactive multi-agent CLI (`agent` / `agent exec`). Override any key under
+# `engine:` in ~/.config/distributed-agent/config.yml, or with
+# `agent config set engine.<key> <value>`.
+engine:
+  team_mode: "auto"          # auto | on | off
+  permission_mode: "auto"    # ask | auto | yolo
+  max_steps: 16              # tool-using turns per agent
+  max_agents: 6              # tasks that may run at the same time
+  context_length: 8192       # used only when a worker does not report its own
+  max_output: 2048           # tokens per model reply
+  temperature: 0.2
+  plan_vote: true            # other models review the plan before work starts
+  review_vote: true          # other models vote on the finished diff
+  verify: true               # run the project's tests after code changes
+  verify_command: ""         # empty = auto-detect
+  max_fix_rounds: 2
+  max_help_requests: 3       # ask_help calls per task
+  stall_timeout: 1800        # give up on a model only after this long with no new output (0 = never)
+  lost_contact_timeout: 120  # keep waiting this long when a worker stops answering
+  slow_notice: 120           # report a slow model this often (0 = never)
