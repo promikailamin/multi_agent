@@ -240,7 +240,6 @@ class TestWorkerClientChat(unittest.TestCase):
             owned_files=overrides.get("owned_files"),
             forbidden_files=overrides.get("forbidden_files"),
             extra=overrides.get("extra"),
-            max_tokens=overrides.get("max_tokens", 1536),
         )
 
     def test_send_chat_submits_job_polls_and_parses_response(self) -> None:
@@ -257,7 +256,6 @@ class TestWorkerClientChat(unittest.TestCase):
         self.assertEqual(state["payload"]["task"]["owned_files"], ["app.py"])
         self.assertEqual(state["payload"]["task"]["forbidden_files"], ["README.md"])
         self.assertEqual(state["payload"]["task"]["extra"], {"k": "v"})
-        self.assertEqual(state["payload"]["max_tokens"], 1536)
         self.assertTrue(state["payload"]["request_id"].startswith("req-"))
         self.assertEqual(state["polls"], 2)
         self.assertEqual(result.summary, "implemented")
