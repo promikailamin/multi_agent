@@ -19,6 +19,8 @@ from server.schemas import (
     CancelResponse,
     ChatJobStatus,
     ChatRequest,
+    GenerateJobStatus,
+    GenerateRequest,
     ValidateRequest,
     ValidateResponse,
     WorkerMetadata,
@@ -33,12 +35,33 @@ WORKER_ID = os.environ.get("WORKER_ID", "worker")
 WORKER_ROLE = os.environ.get("WORKER_ROLE", WORKER_ID)
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5-coder:3b-instruct-q4_K_M")
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+CONTEXT_LENGTH = int(os.environ.get("OLLAMA_CONTEXT_LENGTH") or "8192")
+# How long a streamed reply may stay silent (slow CPU prompt reading counts).
+STREAM_TIMEOUT = float(os.environ.get("OLLAMA_STREAM_TIMEOUT") or "1800")
+
+
+def _keep_alive_value(raw: str) -> Any:
+    """Ollama accepts durations ("24h") or plain numbers (-1 keeps the model loaded)."""
+    try:
+        return int(raw)
+    except ValueError:
+        return raw
+
+
+KEEP_ALIVE = _keep_alive_value(os.environ.get("OLLAMA_KEEP_ALIVE") or "24h")
 
 app = FastAPI(title="Distributed Coding Agent Worker API", version="0.1.0")
 _semaphore = asyncio.Semaphore(max(1, MAX_CONCURRENCY))
 _cancelled_requests: "OrderedDict[str, None]" = OrderedDict()
 _jobs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
-_ollama = OllamaClient(base_url=OLLAMA_HOST, model=OLLAMA_MODEL)
+_generate_jobs: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_ollama = OllamaClient(
+    base_url=OLLAMA_HOST,
+    model=OLLAMA_MODEL,
+    num_ctx=CONTEXT_LENGTH,
+    keep_alive=KEEP_ALIVE,
+    stream_timeout_seconds=STREAM_TIMEOUT,
+)
 
 
 def _mark_cancelled(request_id: str) -> None:
@@ -149,6 +172,8 @@ async def health():
         "role": WORKER_ROLE,
         "model": OLLAMA_MODEL,
         "ollama": ollama_status,
+        "context_length": CONTEXT_LENGTH,
+        "features": ["generate"],
     }
     return JSONResponse(
         status_code=status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -187,6 +212,11 @@ async def cancel_request(
     body: CancelRequest,
 ) -> CancelResponse:
     _mark_cancelled(body.request_id)
+    # Streaming jobs can be interrupted mid-generation, which frees the model.
+    for job in _generate_jobs.values():
+        if job["request_id"] == body.request_id and job["status"] in {"queued", "running"}:
+            job["status"] = "cancelled"
+            job["task"].cancel()
     return CancelResponse(
         request_id=body.request_id,
         cancelled=True,
@@ -202,31 +232,6 @@ def _cancelled_response(req: ChatRequest, reason: str) -> WorkerResponse:
         status="rejected",
         summary=f"Request was cancelled {reason}.",
     )
-
-
-def _normalize_response_status(value: Any) -> Any:
-    """Map common model status spellings onto the worker response enum."""
-    if not isinstance(value, str):
-        return value
-    normalized = value.strip().lower().replace("_", " ")
-    if normalized in {
-        "completed",
-        "complete",
-        "done",
-        "success",
-        "succeeded",
-        "ok",
-        "in progress",
-        "in-progress",
-    }:
-        return "completed"
-    if normalized in {"failed", "failure", "error"}:
-        return "failed"
-    if normalized in {"needs revision", "needs-revision", "revision"}:
-        return "needs_revision"
-    if normalized in {"rejected", "reject"}:
-        return "rejected"
-    return value
 
 
 def _parse_chat_result(req: ChatRequest, raw_content: str) -> WorkerResponse:
@@ -246,8 +251,6 @@ def _parse_chat_result(req: ChatRequest, raw_content: str) -> WorkerResponse:
         parsed["request_id"] = req.request_id
         parsed["worker_id"] = WORKER_ID
         parsed["task_id"] = req.task_id
-        if "status" in parsed:
-            parsed["status"] = _normalize_response_status(parsed["status"])
         parsed.setdefault("raw_output", raw_content[:8000])
         return WorkerResponse.model_validate(parsed)
     except (ValueError, json.JSONDecodeError, ValidationError) as exc:
@@ -371,3 +374,76 @@ async def chat(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=str(exc),
         ) from exc
+
+
+def _generate_snapshot(job: Dict[str, Any]) -> GenerateJobStatus:
+    return GenerateJobStatus(**{key: job[key] for key in GenerateJobStatus.model_fields})
+
+
+async def _run_generate_job(job_id: str, req: GenerateRequest) -> None:
+    job = _generate_jobs.get(job_id)
+    if job is None:
+        return
+
+    def _on_chunk(piece: str) -> None:
+        job["chars"] += len(piece)
+
+    try:
+        async with _semaphore:
+            if job["status"] == "cancelled":
+                return
+            job["status"] = "running"
+            result = await _ollama.chat_stream(
+                messages=[m.model_dump() for m in req.messages],
+                json_mode=req.json_mode,
+                max_tokens=req.max_tokens,
+                temperature=req.temperature,
+                on_chunk=_on_chunk,
+            )
+    except asyncio.CancelledError:
+        job["status"] = "cancelled"
+    except OllamaError as exc:
+        job["status"] = "failed"
+        job["error"] = str(exc)
+    except Exception as exc:  # Keep jobs from getting stuck in a running state.
+        job["status"] = "failed"
+        job["error"] = f"Unexpected worker error: {exc}"
+    else:
+        job.update(result)
+        job["status"] = "completed"
+
+
+@app.post("/v1/generate", response_model=GenerateJobStatus, status_code=status.HTTP_202_ACCEPTED)
+async def create_generate_job(req: GenerateRequest) -> GenerateJobStatus:
+    """Queue a raw chat completion; poll it to stay under Cloudflare's request timeout."""
+    job_id = f"gen-{uuid.uuid4().hex[:12]}"
+    job: Dict[str, Any] = {
+        "job_id": job_id,
+        "request_id": req.request_id,
+        "status": "queued",
+        "worker_id": WORKER_ID,
+        "chars": 0,
+        "content": None,
+        "done_reason": None,
+        "prompt_tokens": None,
+        "output_tokens": None,
+        "error": None,
+    }
+    _generate_jobs[job_id] = job
+    while len(_generate_jobs) > MAX_JOBS:
+        finished = next(
+            (k for k, v in _generate_jobs.items() if v["status"] not in {"queued", "running"}), None
+        )
+        if finished is None:
+            break
+        del _generate_jobs[finished]
+    job["task"] = asyncio.create_task(_run_generate_job(job_id, req))
+    return _generate_snapshot(job)
+
+
+@app.get("/v1/generate/{job_id}", response_model=GenerateJobStatus)
+async def get_generate_job(job_id: str) -> GenerateJobStatus:
+    job = _generate_jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found or expired.")
+    return _generate_snapshot(job)

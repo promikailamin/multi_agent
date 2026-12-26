@@ -107,3 +107,30 @@ class CancelResponse(BaseModel):
     request_id: str
     cancelled: bool
     detail: str = ""
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class GenerateRequest(BaseModel):
+    """Raw multi-turn chat used by the interactive multi-agent CLI."""
+
+    request_id: str
+    messages: List[ChatMessage] = Field(min_length=1, max_length=400)
+    json_mode: bool = False
+    max_tokens: Optional[int] = Field(default=None, ge=16, le=8192)
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
+
+
+class GenerateJobStatus(BaseModel):
+    job_id: str
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
+    worker_id: str
+    chars: int = 0
+    content: Optional[str] = None
+    done_reason: Optional[str] = None
+    prompt_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
+    error: Optional[str] = None
